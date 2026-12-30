@@ -1,0 +1,125 @@
+import type { ProviderId, ProviderPreset } from '../types/roadmap.ts';
+
+export const PROVIDER_PRESETS: Record<ProviderId, ProviderPreset> = {
+  qwen: {
+    id: 'qwen',
+    name: 'Qwen (Alibaba Model Studio / DashScope)',
+    shortName: 'Qwen VL',
+    baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+    defaultVisionModel: 'qwen-vl-max-latest',
+    suggestedModels: [
+      'qwen-vl-max-latest',
+      'qwen-vl-plus-latest',
+      'qwen3.7-plus',
+      'qwen3.8-flash',
+    ],
+    requiresApiKey: true,
+    keyEnvVars: ['QWEN_API_KEY', 'DASHSCOPE_API_KEY'],
+    keyHelpUrl: 'https://modelstudio.console.alibabacloud.com/',
+    keyHelpLabel: 'Get Qwen API Key (Alibaba Model Studio)',
+    notes:
+      'International Singapore endpoint. For Mainland China keys, change Base URL to https://dashscope.aliyuncs.com/compatible-mode/v1.',
+  },
+  kimi: {
+    id: 'kimi',
+    name: 'Kimi (Moonshot AI)',
+    shortName: 'Kimi Vision',
+    baseUrl: 'https://api.moonshot.ai/v1',
+    defaultVisionModel: 'kimi-k3.1-pro',
+    suggestedModels: ['kimi-k3.1-pro', 'kimi-k2.5', 'kimi-latest'],
+    requiresApiKey: true,
+    keyEnvVars: ['KIMI_API_KEY', 'MOONSHOT_API_KEY'],
+    keyHelpUrl: 'https://platform.kimi.ai/console/api-keys',
+    keyHelpLabel: 'Get Kimi API Key (Moonshot Platform)',
+    notes:
+      'Global endpoint (api.moonshot.ai). For China-mainland keys, set Base URL to https://api.moonshot.cn/v1.',
+  },
+  nemotron: {
+    id: 'nemotron',
+    name: 'NVIDIA Nemotron (NVIDIA NIM)',
+    shortName: 'Nemotron VL',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    defaultVisionModel: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+    suggestedModels: [
+      'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+      'nvidia/nemotron-3.5-bolt-e4b',
+    ],
+    requiresApiKey: true,
+    keyEnvVars: ['NVIDIA_API_KEY', 'NEMOTRON_API_KEY'],
+    keyHelpUrl: 'https://build.nvidia.com/',
+    keyHelpLabel: 'Get Free NVIDIA NIM API Key',
+    notes:
+      'Hosted on NVIDIA NIM with free developer credits—zero local GPU or CPU model load on your gaming PC.',
+  },
+  ollama: {
+    id: 'ollama',
+    name: 'Ollama / LM Studio (100% Localhost)',
+    shortName: 'Local Ollama',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    defaultVisionModel: 'qwen2.5vl:7b',
+    suggestedModels: ['qwen2.5vl:7b', 'qwen2.5vl:3b', 'llama3.2-vision:11b', 'minicpm-v'],
+    requiresApiKey: false,
+    keyEnvVars: ['OLLAMA_API_KEY'],
+    keyHelpUrl: 'https://ollama.com/library/qwen2.5vl',
+    keyHelpLabel: 'Ollama Qwen-VL Models',
+    notes:
+      'Connects directly to localhost Ollama (11434) or LM Studio (http://127.0.0.1:1234/v1). No API key needed; use GPU offload to keep CPU near idle.',
+  },
+  openrouter: {
+    id: 'openrouter',
+    name: 'OpenRouter (Qwen / Kimi / Nemotron Free & Paid)',
+    shortName: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    defaultVisionModel: 'qwen/qwen2.5-vl-72b-instruct:free',
+    suggestedModels: [
+      'qwen/qwen2.5-vl-72b-instruct:free',
+      'moonshotai/kimi-k2.5',
+      'nvidia/nemotron-nano-12b-v2-vl:free',
+    ],
+    requiresApiKey: true,
+    keyEnvVars: ['OPENROUTER_API_KEY'],
+    keyHelpUrl: 'https://openrouter.ai/keys',
+    keyHelpLabel: 'Get OpenRouter API Key',
+    notes:
+      'Single OpenAI-compatible key giving access to Qwen, Kimi, and Nemotron including :free models.',
+  },
+  custom: {
+    id: 'custom',
+    name: 'Custom OpenAI-Compatible Endpoint',
+    shortName: 'Custom API',
+    baseUrl: 'http://127.0.0.1:8000/v1',
+    defaultVisionModel: 'Qwen/Qwen2.5-VL-7B-Instruct',
+    suggestedModels: ['Qwen/Qwen2.5-VL-7B-Instruct', 'local-model'],
+    requiresApiKey: false,
+    keyEnvVars: ['LOCAL_OPENAI_API_KEY', 'OPENAI_API_KEY'],
+    keyHelpUrl: 'https://github.com/vllm-project/vllm',
+    keyHelpLabel: 'OpenAI-Compatible Server Docs',
+    notes:
+      'Point to any vLLM, SGLang, llama.cpp server, or custom OpenAI-compatible gateway on your LAN or PC.',
+  },
+  gemini: {
+    id: 'gemini',
+    name: 'Google Gemini (Free Tier Compatible)',
+    shortName: 'Gemini Free',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    defaultVisionModel: 'gemini-helium',
+    suggestedModels: ['gemini-helium', 'gemini-4-hydrogen'],
+    requiresApiKey: true,
+    keyEnvVars: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+    keyHelpUrl: 'https://aistudio.google.com/apikey',
+    keyHelpLabel: 'Get Free Gemini API Key',
+    notes:
+      'Uses Gemini OpenAI-compatible endpoint with Free-Tier-eligible models (gemini-helium / gemini-4-hydrogen).',
+  },
+};
+
+export const PROVIDER_ORDER: ProviderId[] = [
+  'qwen',
+  'kimi',
+  'nemotron',
+  'ollama',
+  'openrouter',
+  'custom',
+  'gemini',
+];
