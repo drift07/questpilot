@@ -14,6 +14,7 @@ import {
   MicOff,
   Monitor,
   PhoneOff,
+  PictureInPicture2,
   Play,
   Plus,
   RotateCcw,
@@ -28,8 +29,14 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import {
+  DEFAULT_ELEVENLABS_VOICE,
+  ELEVENLABS_MODELS,
+  type ElevenLabsModelId,
+} from './data/elevenLabs';
+import { isKokoroVoice, KOKORO_VOICES } from './data/kokoro';
 import { PRESET_ROADMAPS } from './data/presets';
-import { PROVIDER_ORDER, PROVIDER_PRESETS } from './data/providers';
+import { DEFAULT_PROVIDER_ID, PROVIDER_ORDER, PROVIDER_PRESETS } from './data/providers';
 import {
   BackgroundVideoPlayer,
   type BackgroundVideoPlayerHandle,
@@ -37,7 +44,12 @@ import {
 import { formatTimecode } from './utils/timecode';
 import { AnalyzeWalkthroughModal } from './components/AnalyzeWalkthroughModal';
 import { SettingsModal } from './components/SettingsModal';
-import { useLocalCoPilot } from './hooks/useLocalCoPilot';
+import { MiniHud } from './components/MiniHud';
+import { CPU_PROFILE_SPECS, useLocalCoPilot } from './hooks/useLocalCoPilot';
+import { useMiniHudWindow } from './hooks/useMiniHudWindow';
+import type { VoiceConfig, VoiceEngine } from './utils/speechQueue';
+import { selectMiniHud } from './utils/miniHud';
+import { DEFAULT_DIFF_SENSITIVITY } from './utils/pixelDiff';
 import type {
   CpuProfile,
   HudAlert,
@@ -50,16 +62,23 @@ import type {
 } from './types/roadmap';
 
 const STORAGE_KEY = 'questpilot_roadmaps_v1';
-const PROVIDER_META_KEY = 'questpilot_provider_meta_v1';
+const PROVIDER_META_KEY = 'questpilot_provider_meta_v3';
+const OLD_PROVIDER_META_KEYS = ['questpilot_provider_meta_v2', 'questpilot_provider_meta_v1'];
+// Earlier versions saved these defaults just by opening the app, so they are not real choices.
+const OLD_DEFAULT_MODELS = ['qwen-vl-max-latest', 'gemini-3.5-flash-lite'];
+const PREFS_KEY = 'questpilot_prefs_v1';
 
 type FilterOption = 'all' | 'missable_only' | MilestoneCategory;
 
 function loadInitialProviderMeta(): { providerId: ProviderId; baseUrl: string; model: string } {
   try {
-    const raw = window.localStorage.getItem(PROVIDER_META_KEY);
+    const current = window.localStorage.getItem(PROVIDER_META_KEY);
+    const raw =
+      current ?? OLD_PROVIDER_META_KEYS.map((k) => window.localStorage.getItem(k)).find(Boolean);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<ProviderConfig>;
-      if (parsed.providerId && parsed.providerId in PROVIDER_PRESETS) {
+      const isOldDefault = current === null && OLD_DEFAULT_MODELS.includes(parsed.model ?? '');
+      if (!isOldDefault && parsed.providerId && parsed.providerId in PROVIDER_PRESETS) {
         const preset = PROVIDER_PRESETS[parsed.providerId];
         return {
           providerId: parsed.providerId,
@@ -69,14 +88,50 @@ function loadInitialProviderMeta(): { providerId: ProviderId; baseUrl: string; m
       }
     }
   } catch {
-    // Fallback to Qwen default
+    // Fall back to the default provider
   }
-  const qwen = PROVIDER_PRESETS.qwen;
+  const preset = PROVIDER_PRESETS[DEFAULT_PROVIDER_ID];
   return {
-    providerId: 'qwen',
-    baseUrl: qwen.baseUrl,
-    model: qwen.defaultVisionModel,
+    providerId: DEFAULT_PROVIDER_ID,
+    baseUrl: preset.baseUrl,
+    model: preset.defaultVisionModel,
   };
+}
+
+interface Preferences {
+  cpuProfile: CpuProfile;
+  diffSensitivity: number;
+  ignoreHudEdges: boolean;
+  proactiveAlerts: boolean;
+  ttsEnabled: boolean;
+  voiceEngine: VoiceEngine;
+  /** '' = automatic, 'eleven:<id>', 'kokoro:<id>' or 'browser:<name>'. */
+  voice: string;
+  vadBargeIn: boolean;
+  voiceModel: ElevenLabsModelId;
+  videoProximityRadar: boolean;
+}
+
+function loadPreferences(): Preferences {
+  const defaults: Preferences = {
+    cpuProfile: 'eco',
+    diffSensitivity: DEFAULT_DIFF_SENSITIVITY,
+    ignoreHudEdges: false,
+    proactiveAlerts: true,
+    ttsEnabled: true,
+    voiceEngine: 'os',
+    voice: '',
+    vadBargeIn: false,
+    voiceModel: ELEVENLABS_MODELS[0].id,
+    videoProximityRadar: true,
+  };
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(PREFS_KEY) || '{}') as Partial<Preferences>;
+    const merged = { ...defaults, ...saved };
+    return merged.cpuProfile in CPU_PROFILE_SPECS ? merged : defaults;
+  } catch {
+    return defaults;
+  }
 }
 
 export function App() {
@@ -119,13 +174,42 @@ export function App() {
     ...loadInitialProviderMeta(),
     apiKey: '',
   }));
+  const [isElevenLabsReady, setIsElevenLabsReady] = useState(false);
   const [perProviderKeys, setPerProviderKeys] = useState<Partial<Record<ProviderId, string>>>({});
   const [providerVerified, setProviderVerified] = useState(false);
 
-  const [cpuProfile, setCpuProfile] = useState<CpuProfile>('eco');
-  const [proactiveAlerts, setProactiveAlerts] = useState(true);
-  const [ttsEnabled, setTtsEnabled] = useState(true);
-  const [videoProximityRadar, setVideoProximityRadar] = useState(true);
+  const [prefs, setPrefs] = useState(loadPreferences);
+  const {
+    cpuProfile,
+    diffSensitivity,
+    ignoreHudEdges,
+    proactiveAlerts,
+    ttsEnabled,
+    voiceEngine,
+    voice,
+    vadBargeIn,
+    voiceModel,
+    videoProximityRadar,
+  } = prefs;
+  const updatePrefs = useCallback((patch: Partial<Preferences>) => {
+    setPrefs((prev) => ({ ...prev, ...patch }));
+  }, []);
+  const voiceConfig = useMemo(
+    (): VoiceConfig => {
+      const chosen = (kind: string) => (voice.startsWith(kind) ? voice.slice(kind.length) : '');
+      const kokoroVoice = chosen('kokoro:');
+      return {
+        engine: voiceEngine,
+        kokoroVoice: isKokoroVoice(kokoroVoice) ? kokoroVoice : KOKORO_VOICES[0].id,
+        elevenLabsVoiceId: isElevenLabsReady
+          ? chosen('eleven:') || DEFAULT_ELEVENLABS_VOICE.id
+          : '',
+        elevenLabsModel: voiceModel,
+        browserVoice: chosen('browser:'),
+      };
+    },
+    [isElevenLabsReady, voice, voiceEngine, voiceModel],
+  );
   const [typedPrompt, setTypedPrompt] = useState('');
 
   const playerRef = useRef<BackgroundVideoPlayerHandle | null>(null);
@@ -154,23 +238,34 @@ export function App() {
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(
-        PROVIDER_META_KEY,
-        JSON.stringify({
-          providerId: providerConfig.providerId,
-          baseUrl: providerConfig.baseUrl,
-          model: providerConfig.model,
-        }),
-      );
+      for (const key of OLD_PROVIDER_META_KEYS) window.localStorage.removeItem(key);
+      const { providerId, baseUrl, model } = providerConfig;
+      const preset = PROVIDER_PRESETS[DEFAULT_PROVIDER_ID];
+      const isDefault =
+        providerId === DEFAULT_PROVIDER_ID &&
+        baseUrl === preset.baseUrl &&
+        model === preset.defaultVisionModel;
+      // Only real choices are saved, so a new default reaches everyone who never picked one.
+      if (isDefault) window.localStorage.removeItem(PROVIDER_META_KEY);
+      else window.localStorage.setItem(PROVIDER_META_KEY, JSON.stringify({ providerId, baseUrl, model }));
     } catch {
       // Ignore storage quota issues
     }
-  }, [providerConfig.baseUrl, providerConfig.model, providerConfig.providerId]);
+  }, [providerConfig]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [prefs]);
 
   useEffect(() => {
     fetch('/api/status')
       .then((r) => r.json())
-      .then((d: { envKeysPresent?: Record<ProviderId, boolean> }) => {
+      .then((d: { envKeysPresent?: Record<ProviderId, boolean>; elevenLabsReady?: boolean }) => {
+        setIsElevenLabsReady(Boolean(d.elevenLabsReady));
         if (d.envKeysPresent) setEnvKeysPresent(d.envKeysPresent);
       })
       .catch(() => {});
@@ -343,7 +438,8 @@ export function App() {
 
   const handleVideoTimeUpdate = useCallback(
     (sec: number) => {
-      setCurrentVideoTimeSec(sec);
+      // Whole seconds are enough here and spare the page several renders a second.
+      setCurrentVideoTimeSec(Math.floor(sec));
       if (!videoProximityRadar) return;
 
       for (const m of activeRoadmap.milestones) {
@@ -391,6 +487,7 @@ export function App() {
     framesSkippedCount,
     lastFrameSizeKb,
     lastDiffPct,
+    watchIntervalMs,
     transcripts,
     screenPreviewVideoRef,
     startCoPilot,
@@ -401,18 +498,41 @@ export function App() {
     runInstantScreenScan,
     sendTextPrompt,
     cancelSpeech,
+    previewVoice,
+    neuralStatus,
   } = useLocalCoPilot({
     roadmap: activeRoadmap,
     providerConfig,
     cpuProfile,
+    diffSensitivity,
+    ignoreHudEdges,
     proactiveAlerts,
     ttsEnabled,
+    voiceConfig,
+    vadBargeIn,
     currentVideoTimeSec,
     onUpdateMilestoneStatus: updateMilestoneStatus,
     onSeekVideo: handleSeekVideo,
     onControlPlayback: handleControlPlayback,
     onPushAlert: pushAlert,
   });
+
+  const notifyMiniHud = useCallback(
+    (title: string, message: string) => pushAlert({ urgency: 'info', title, message }),
+    [pushAlert],
+  );
+  const { hudWindow, openMiniHud, closeMiniHud } = useMiniHudWindow(notifyMiniHud);
+  const miniHudView = useMemo(
+    () => selectMiniHud(activeRoadmap.milestones, alerts),
+    [activeRoadmap.milestones, alerts],
+  );
+
+  const handleEnvKeySaved = useCallback((id: ProviderId) => {
+    setEnvKeysPresent((prev) => ({ ...prev, [id]: true }));
+    // The server has it now, so the page no longer needs to hold a copy.
+    setPerProviderKeys((prev) => ({ ...prev, [id]: '' }));
+    setProviderConfig((prev) => (prev.providerId === id ? { ...prev, apiKey: '' } : prev));
+  }, []);
 
   const completionStats = useMemo(() => {
     const total = activeRoadmap.milestones.length;
@@ -451,6 +571,7 @@ export function App() {
   const handleRoadmapAnalyzed = (
     newRoadmap: WalkthroughRoadmap,
     localObjectUrl: string | null,
+    timingSource?: 'chapters' | 'captions' | 'none',
   ) => {
     setRoadmaps((prev) => [newRoadmap, ...prev]);
     setActiveRoadmapId(newRoadmap.id);
@@ -460,7 +581,10 @@ export function App() {
     pushAlert({
       urgency: 'tactical',
       title: `Indexed ${newRoadmap.milestones.length} Objectives for ${newRoadmap.game_title}`,
-      message: `Powered by ${activePreset.shortName}. Share your game window and start Eco Co-Pilot.`,
+      message:
+        timingSource === 'none'
+          ? 'This video has no chapters or captions, so its timestamps are estimates. Check them before relying on a missable warning.'
+          : `Powered by ${activePreset.shortName}. Share your game window and start Eco Co-Pilot.`,
     });
   };
 
@@ -515,7 +639,7 @@ export function App() {
             className="select-control"
             value={providerConfig.providerId}
             onChange={(e) => handleSelectProvider(e.target.value as ProviderId)}
-            title="Switch active AI provider (Qwen, Kimi, NVIDIA Nemotron, Ollama, OpenRouter, Gemini)"
+            title="Switch active AI provider (Gemini, Qwen, Kimi, NVIDIA Nemotron, Ollama, OpenRouter)"
           >
             {PROVIDER_ORDER.map((id) => (
               <option key={id} value={id}>
@@ -546,6 +670,18 @@ export function App() {
           >
             <Plus size={15} />
             Index Walkthrough
+          </button>
+
+          <button
+            type="button"
+            id="btn-toggle-mini-hud"
+            className="btn"
+            aria-pressed={hudWindow !== null}
+            onClick={hudWindow ? closeMiniHud : openMiniHud}
+            title="Small always-on-top window to keep over a borderless-windowed game"
+          >
+            <PictureInPicture2 size={15} />
+            {hudWindow ? 'Close Mini-HUD' : 'Pop Out Mini-HUD'}
           </button>
 
           <button
@@ -638,11 +774,11 @@ export function App() {
                   title="Low-CPU screen diff gating keeps game FPS high"
                 >
                   <Cpu size={11} />
-                  {cpuProfile === 'eco'
-                    ? 'ECO · 8s DIFF-GATED'
-                    : cpuProfile === 'balanced'
-                      ? 'BALANCED · 4s'
-                      : 'MANUAL · 0% BG CPU'}
+                  {cpuProfile === 'manual_only'
+                    ? 'MANUAL · 0% BG CPU'
+                    : `${cpuProfile === 'eco' ? 'ECO' : 'BALANCED'} · ${Math.round(
+                        (watchIntervalMs || CPU_PROFILE_SPECS[cpuProfile].intervalMs) / 1000,
+                      )}s DIFF-GATED`}
                 </span>
 
                 <span className="meta-tag amber">{activePreset.shortName.toUpperCase()}</span>
@@ -772,7 +908,7 @@ export function App() {
                         style={{ padding: '3px 7px', fontSize: '0.72rem' }}
                         onClick={() => {
                           if (ttsEnabled) cancelSpeech();
-                          setTtsEnabled(!ttsEnabled);
+                          updatePrefs({ ttsEnabled: !ttsEnabled });
                         }}
                         title={ttsEnabled ? 'Mute AI spoken voice' : 'Enable AI spoken voice'}
                       >
@@ -1189,15 +1325,46 @@ export function App() {
         onSelectProvider={handleSelectProvider}
         onUpdateProviderConfig={handleUpdateProviderConfig}
         onProviderVerified={setProviderVerified}
+        onEnvKeySaved={handleEnvKeySaved}
         cpuProfile={cpuProfile}
-        setCpuProfile={setCpuProfile}
+        setCpuProfile={(val) => updatePrefs({ cpuProfile: val })}
+        diffSensitivity={diffSensitivity}
+        setDiffSensitivity={(val) => updatePrefs({ diffSensitivity: val })}
+        ignoreHudEdges={ignoreHudEdges}
+        setIgnoreHudEdges={(val) => updatePrefs({ ignoreHudEdges: val })}
         proactiveAlerts={proactiveAlerts}
-        setProactiveAlerts={setProactiveAlerts}
+        setProactiveAlerts={(val) => updatePrefs({ proactiveAlerts: val })}
         ttsEnabled={ttsEnabled}
-        setTtsEnabled={setTtsEnabled}
+        setTtsEnabled={(val) => updatePrefs({ ttsEnabled: val })}
+        voiceSettings={{
+          engine: voiceEngine,
+          // Voices belong to one engine, so switching starts from that engine's default.
+          setEngine: (val) => updatePrefs({ voiceEngine: val, voice: '' }),
+          neuralStatus,
+          vadBargeIn,
+          setVadBargeIn: (val) => updatePrefs({ vadBargeIn: val }),
+          voice,
+          setVoice: (val) => updatePrefs({ voice: val }),
+          voiceModel,
+          setVoiceModel: (val) => updatePrefs({ voiceModel: val }),
+          isElevenLabsReady,
+          onElevenLabsKeySaved: () => setIsElevenLabsReady(true),
+          onPreviewVoice: previewVoice,
+        }}
         videoProximityRadar={videoProximityRadar}
-        setVideoProximityRadar={setVideoProximityRadar}
+        setVideoProximityRadar={(val) => updatePrefs({ videoProximityRadar: val })}
       />
+
+      {hudWindow && (
+        <MiniHud
+          hudWindow={hudWindow}
+          view={miniHudView}
+          isActive={isActive}
+          micMode={micMode}
+          isPttPressed={isPttPressed}
+          onPttChange={setIsPttPressed}
+        />
+      )}
     </div>
   );
 }

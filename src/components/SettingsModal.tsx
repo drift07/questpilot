@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Cpu, ExternalLink, KeyRound, Loader2, Sliders, X } from 'lucide-react';
+import { CheckCircle2, Cpu, ExternalLink, KeyRound, Loader2, Save, Sliders, X } from 'lucide-react';
 import { PROVIDER_ORDER, PROVIDER_PRESETS } from '../data/providers';
+import { CPU_PROFILE_SPECS } from '../hooks/useLocalCoPilot';
 import type { CpuProfile, ProviderConfig, ProviderId } from '../types/roadmap';
+import { providerHeaders } from '../utils/copilotClient';
+import { effectiveThreshold } from '../utils/pixelDiff';
+import { FreeStackSetup } from './FreeStackSetup';
+import { VoiceSettings, type VoiceSettingsProps } from './VoiceSettings';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -11,12 +16,18 @@ interface SettingsModalProps {
   onSelectProvider: (id: ProviderId) => void;
   onUpdateProviderConfig: (patch: Partial<ProviderConfig>) => void;
   onProviderVerified: (valid: boolean) => void;
+  onEnvKeySaved: (id: ProviderId) => void;
   cpuProfile: CpuProfile;
   setCpuProfile: (val: CpuProfile) => void;
+  diffSensitivity: number;
+  setDiffSensitivity: (val: number) => void;
+  ignoreHudEdges: boolean;
+  setIgnoreHudEdges: (val: boolean) => void;
   proactiveAlerts: boolean;
   setProactiveAlerts: (val: boolean) => void;
   ttsEnabled: boolean;
   setTtsEnabled: (val: boolean) => void;
+  voiceSettings: VoiceSettingsProps;
   videoProximityRadar: boolean;
   setVideoProximityRadar: (val: boolean) => void;
 }
@@ -29,17 +40,24 @@ export function SettingsModal({
   onSelectProvider,
   onUpdateProviderConfig,
   onProviderVerified,
+  onEnvKeySaved,
   cpuProfile,
   setCpuProfile,
+  diffSensitivity,
+  setDiffSensitivity,
+  ignoreHudEdges,
+  setIgnoreHudEdges,
   proactiveAlerts,
   setProactiveAlerts,
   ttsEnabled,
   setTtsEnabled,
+  voiceSettings,
   videoProximityRadar,
   setVideoProximityRadar,
 }: SettingsModalProps) {
   const [verifyState, setVerifyState] = useState<'idle' | 'checking' | 'valid' | 'invalid'>('idle');
   const [verifyMsg, setVerifyMsg] = useState('');
+  const [isSavingKey, setIsSavingKey] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -59,28 +77,25 @@ export function SettingsModal({
     setVerifyState('checking');
     setVerifyMsg('');
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'x-provider-id': providerConfig.providerId,
-        'x-provider-base-url': providerConfig.baseUrl,
-        'x-provider-model': providerConfig.model,
-      };
-      if (providerConfig.apiKey.trim()) {
-        headers['x-provider-api-key'] = providerConfig.apiKey.trim();
-      }
       const resp = await fetch('/api/verify-provider', {
         method: 'POST',
-        headers,
-        body: JSON.stringify({
-          providerId: providerConfig.providerId,
-          baseUrl: providerConfig.baseUrl,
-          model: providerConfig.model,
-        }),
+        headers: providerHeaders(providerConfig),
+        body: '{}',
       });
-      const data = (await resp.json()) as { ok?: boolean; error?: string; model?: string };
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        error?: string;
+        model?: string;
+        fallbackFrom?: string;
+        fallbackReason?: 'busy' | 'limit';
+      };
       if (resp.ok && data.ok) {
         setVerifyState('valid');
-        setVerifyMsg(`Connected cleanly to ${preset.shortName} (${data.model || providerConfig.model}).`);
+        setVerifyMsg(
+          data.fallbackFrom
+            ? `Your key works. ${data.fallbackFrom} ${data.fallbackReason === 'limit' ? 'has reached its limit' : 'is overloaded'}, so ${data.model} answers for now.`
+            : `Connected cleanly to ${preset.shortName} (${data.model || providerConfig.model}).`,
+        );
         onProviderVerified(true);
       } else {
         setVerifyState('invalid');
@@ -93,6 +108,36 @@ export function SettingsModal({
       onProviderVerified(false);
     }
   };
+
+  const handleSaveKey = async () => {
+    setIsSavingKey(true);
+    try {
+      const resp = await fetch('/api/save-env-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: providerConfig.providerId,
+          apiKey: providerConfig.apiKey.trim(),
+        }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; error?: string; envVar?: string };
+      if (!resp.ok || !data.ok) throw new Error(data.error || 'Could not save the key.');
+      onEnvKeySaved(providerConfig.providerId);
+      // Saved is not the same as working, so this must not show the "connected" tick.
+      setVerifyState('idle');
+      setVerifyMsg(`Saved to your local .env as ${data.envVar}. Press Test Connection to check it.`);
+    } catch (err: unknown) {
+      setVerifyState('invalid');
+      setVerifyMsg(err instanceof Error ? err.message : 'Could not save the key.');
+    } finally {
+      setIsSavingKey(false);
+    }
+  };
+
+  const threshold = effectiveThreshold(
+    CPU_PROFILE_SPECS[cpuProfile].diffThresholdPct,
+    diffSensitivity,
+  );
 
   return (
     <div
@@ -122,6 +167,18 @@ export function SettingsModal({
         </div>
 
         <div className="modal-body" style={{ maxHeight: '80vh', overflowY: 'auto' }}>
+          <FreeStackSetup
+            providerConfig={providerConfig}
+            envKeysPresent={envKeysPresent}
+            onUse={(id, patch) => {
+              onSelectProvider(id);
+              if (patch) onUpdateProviderConfig(patch);
+              if (voiceSettings.engine === 'elevenlabs') voiceSettings.setEngine('os');
+              setVerifyState('idle');
+              setVerifyMsg('');
+            }}
+          />
+
           {/* Provider Selection */}
           <div className="field-group">
             <label htmlFor="select-provider-id">AI Provider</label>
@@ -260,6 +317,17 @@ export function SettingsModal({
                 )}
                 {verifyState === 'checking' ? 'Testing...' : 'Test Connection'}
               </button>
+              <button
+                type="button"
+                id="btn-save-env-key"
+                className="btn"
+                onClick={handleSaveKey}
+                disabled={isSavingKey || !providerConfig.apiKey.trim()}
+                title={`Writes ${preset.keyEnvVars[0]} to the .env file in your QuestPilot folder`}
+              >
+                <Save size={14} />
+                Save Key to Local .env
+              </button>
             </div>
 
             {verifyMsg && (
@@ -267,7 +335,7 @@ export function SettingsModal({
                 style={{
                   fontSize: '0.76rem',
                   color:
-                    verifyState === 'valid' ? 'hsl(154, 60%, 70%)' : 'hsl(14, 88%, 74%)',
+                    verifyState === 'invalid' ? 'hsl(14, 88%, 74%)' : 'hsl(154, 60%, 70%)',
                 }}
               >
                 {verifyMsg}
@@ -288,10 +356,10 @@ export function SettingsModal({
               onChange={(e) => setCpuProfile(e.target.value as CpuProfile)}
             >
               <option value="eco">
-                Ultra-Low CPU Eco (Recommended) — 8s diff-gated check, 512px JPEG, skips static scenes
+                Ultra-Low CPU Eco (Recommended) — checks every 8s, slowing to 20s when quiet, 512px JPEG
               </option>
               <option value="balanced">
-                Balanced Watch — 4s diff-gated check, 640px JPEG
+                Balanced Watch — checks every 4s, slowing to 10s when quiet, 640px JPEG
               </option>
               <option value="manual_only">
                 Manual Scan Only (0% background polling CPU) — only captures when you speak or click Scan
@@ -302,8 +370,40 @@ export function SettingsModal({
             </span>
           </div>
 
+          <div className="field-group">
+            <label htmlFor="range-diff-sensitivity">Diff Sensitivity: {diffSensitivity}</label>
+            <input
+              id="range-diff-sensitivity"
+              type="range"
+              min={1}
+              max={10}
+              step={1}
+              value={diffSensitivity}
+              onChange={(e) => setDiffSensitivity(Number(e.target.value))}
+              disabled={cpuProfile === 'manual_only'}
+              style={{ accentColor: 'var(--accent-brass)' }}
+            />
+            <span className="field-hint">
+              {cpuProfile === 'manual_only'
+                ? 'Not used in Manual Scan Only.'
+                : `The AI checks your screen once ${threshold}% of it has changed. Lower the slider if rain, particles or idle animations trigger too many checks.`}
+            </span>
+          </div>
+
+          <VoiceSettings {...voiceSettings} />
+
           {/* Behavior Toggles */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer', fontSize: '0.82rem' }}>
+              <input
+                id="chk-ignore-hud-edges"
+                type="checkbox"
+                checked={ignoreHudEdges}
+                onChange={(e) => setIgnoreHudEdges(e.target.checked)}
+              />
+              Ignore HUD Edges (skip the top and bottom 12%, where minimaps and health bars animate)
+            </label>
+
             <label style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer', fontSize: '0.82rem' }}>
               <input
                 id="chk-proactive-alerts"
@@ -321,7 +421,7 @@ export function SettingsModal({
                 checked={ttsEnabled}
                 onChange={(e) => setTtsEnabled(e.target.checked)}
               />
-              Spoken Voice Callouts with Instant Barge-In (OS SpeechSynthesis — ~0% CPU)
+              Spoken Voice Callouts with Instant Barge-In
             </label>
 
             <label style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer', fontSize: '0.82rem' }}>
