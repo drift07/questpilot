@@ -19,5 +19,5 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["vite.config.ts", "server/**/*.ts", "src/data/providers.ts", "src/types/roadmap.ts"]
+  "include": ["vite.config.ts", "server/**/*.ts", "tests/**/*.ts"]
 }

@@ -1119,6 +1119,58 @@ button {
   color: var(--text-muted);
 }
 
+.free-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid hsla(38, 66%, 58%, 0.35);
+  background: var(--bg-inset);
+}
+
+.free-stack h3 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.free-stack p {
+  margin: 0;
+}
+
+.free-stack .btn[aria-pressed='true'] {
+  border-color: hsla(38, 66%, 58%, 0.45);
+  background: var(--accent-brass-soft);
+  color: var(--accent-brass);
+}
+
+.free-stack a {
+  color: var(--accent-brass);
+}
+
+.free-stack-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.free-stack-row > div {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.8rem;
+}
+
+.free-stack-extra {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 0.76rem;
+}
+
 .error-banner {
   padding: 10px 13px;
   border-radius: var(--radius-sm);
@@ -1130,4 +1182,78 @@ button {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
+}
+
+/* Pop-out Mini-HUD */
+.mini-hud-window {
+  min-height: 0;
+  overflow: hidden auto;
+}
+
+.mini-hud {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 100vh;
+  padding: 10px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.mini-hud-progress {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.mini-hud-progress .progress-track {
+  flex: 1;
+}
+
+.mini-hud-warning {
+  display: flex;
+  gap: 7px;
+  padding: 7px 9px;
+  border-left: 3px solid var(--status-missable);
+  border-radius: var(--radius-sm);
+  background: var(--status-missable-soft);
+}
+
+.mini-hud-warning svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--status-missable);
+}
+
+.mini-hud-warning p {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.mini-hud-objectives {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mini-hud-objectives li {
+  padding-left: 8px;
+  border-left: 2px solid var(--border-strong);
+}
+
+.mini-hud-objectives li.active {
+  border-left-color: var(--accent-brass);
+}
+
+.mini-hud-objectives span {
+  display: block;
+  color: var(--text-secondary);
 }

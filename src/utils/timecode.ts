@@ -8,3 +8,10 @@ export function formatTimecode(totalSec: number): string {
   }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
+
+/** Reads "4:08" or "1:02:03"; returns null for anything else. */
+export function parseTimecode(label: string): number | null {
+  const match = label.trim().match(/^(?:(\d{1,2}):)?(\d{1,3}):([0-5]\d)$/);
+  if (!match) return null;
+  return Number(match[1] || 0) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+}

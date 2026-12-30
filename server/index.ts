@@ -1,41 +1,53 @@
-import 'dotenv/config';
+import path from 'node:path';
 import cors from 'cors';
-import express, { type Request, type Response } from 'express';
-import { PROVIDER_ORDER, PROVIDER_PRESETS } from '../src/data/providers.ts';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { ELEVENLABS_KEY_ENV } from '../src/data/elevenLabs.ts';
+import { DEFAULT_PROVIDER_ID, PROVIDER_ORDER, PROVIDER_PRESETS } from '../src/data/providers.ts';
 import type { ProviderId } from '../src/types/roadmap.ts';
+import { extractYouTubeId } from '../src/utils/youtubeId.ts';
+import {
+  forgetModelProfile,
+  isKnownBlind,
+  NoVisionError,
+  ProviderError,
+  type ChatMessage,
+  type ToolSpec,
+} from './lib/chatClient.ts';
+import { formatTimecode } from '../src/utils/timecode.ts';
+import type { ToolCall } from '../src/utils/toolCalls.ts';
+import { forgetCooldown, runChatWithFallback } from './lib/fallback.ts';
+import { listVoices, synthesizeSpeech } from './lib/elevenLabs.ts';
+import { isSafeKeyValue, saveEnvKey } from './lib/envFile.ts';
+import { extractJsonObject, normalizeMilestones } from './lib/jsonRoadmap.ts';
+import { detectLocalModels } from './lib/localModels.ts';
+import { fetchYouTubeLightweightContext, type YouTubeContext } from './lib/youtube.ts';
+
+const ENV_PATH =
+  process.env.QUESTPILOT_ENV_PATH || path.resolve(import.meta.dirname, '..', '.env');
+dotenv.config({ path: ENV_PATH, quiet: true });
 
 const app = express();
+const HOST = '127.0.0.1';
 const PORT = Number(process.env.API_PORT || 3001);
+const ALLOWED_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1']);
 
-app.use(cors());
+// CORS only hides responses from other sites; it does not stop their requests from running.
+// The Host check also defeats DNS rebinding, where a hostile domain resolves to 127.0.0.1.
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const host = (req.headers.host || '').replace(/:\d+$/, '');
+  const origin = req.headers.origin;
+  if (!LOOPBACK_HOSTS.has(host) || (origin && !ALLOWED_ORIGINS.includes(origin))) {
+    res.status(403).json({ error: 'QuestPilot only accepts requests from its own local page.' });
+    return;
+  }
+  next();
+});
+app.use(cors({ origin: ALLOWED_ORIGINS }));
 app.use(express.json({ limit: '25mb' }));
 
-interface OpenAiToolCall {
-  id: string;
-  type: 'function';
-  function: {
-    name: string;
-    arguments: string;
-  };
-}
-
-interface OpenAiChatResponse {
-  choices?: Array<{
-    message?: {
-      role?: string;
-      content?: string | Array<{ type?: string; text?: string }> | null;
-      tool_calls?: OpenAiToolCall[];
-    };
-  }>;
-  usage?: {
-    prompt_tokens?: number;
-    completion_tokens?: number;
-    total_tokens?: number;
-  };
-  error?: { message?: string };
-}
-
-const CO_PILOT_OPENAI_TOOLS = [
+const CO_PILOT_TOOLS: ToolSpec[] = [
   {
     type: 'function',
     function: {
@@ -111,10 +123,16 @@ const CO_PILOT_OPENAI_TOOLS = [
   },
 ];
 
+/** Only the default model has a backup; a model the player picked is always respected. */
+function fallbackPlan(cfg: ReturnType<typeof resolveProviderConfig>, patienceMs: number) {
+  const isDefault = cfg.model === cfg.preset.defaultVisionModel;
+  return { model: isDefault ? cfg.preset.fallbackModel : undefined, patienceMs };
+}
+
 function resolveProviderConfig(req: Request, bodyOverride?: Record<string, unknown>) {
-  const rawId = String(bodyOverride?.providerId || req.header('x-provider-id') || 'qwen');
+  const rawId = String(bodyOverride?.providerId || req.header('x-provider-id') || DEFAULT_PROVIDER_ID);
   const providerId: ProviderId =
-    rawId in PROVIDER_PRESETS ? (rawId as ProviderId) : 'qwen';
+    rawId in PROVIDER_PRESETS ? (rawId as ProviderId) : DEFAULT_PROVIDER_ID;
   const preset = PROVIDER_PRESETS[providerId];
 
   const baseUrlRaw = String(
@@ -140,179 +158,21 @@ function resolveProviderConfig(req: Request, bodyOverride?: Record<string, unkno
   return { providerId, preset, baseUrl, model, apiKey };
 }
 
-function extractAssistantText(
-  content: string | Array<{ type?: string; text?: string }> | null | undefined,
-): string {
-  if (!content) return '';
-  if (typeof content === 'string') return content.trim();
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => (typeof part?.text === 'string' ? part.text : ''))
-      .join('')
-      .trim();
-  }
-  return '';
+function sendError(res: Response, err: unknown, fallback: string) {
+  const status = err instanceof ProviderError ? err.status : 500;
+  if (!(err instanceof ProviderError)) console.error(`[${fallback}]`, err);
+  res
+    .status(status >= 400 && status < 600 ? status : 502)
+    .json({ ok: false, error: err instanceof Error ? err.message : fallback });
 }
 
-function extractJsonObject(raw: string): Record<string, unknown> {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
-  try {
-    return JSON.parse(candidate) as Record<string, unknown>;
-  } catch {
-    const start = candidate.indexOf('{');
-    const end = candidate.lastIndexOf('}');
-    if (start >= 0 && end > start) {
-      return JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
-    }
-    throw new Error('Model response did not contain valid JSON roadmap data.');
-  }
-}
-
-async function callOpenAiCompatibleChat(params: {
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-  messages: Array<Record<string, unknown>>;
-  tools?: Array<Record<string, unknown>>;
-  maxTokens?: number;
-  temperature?: number;
-  jsonMode?: boolean;
-  timeoutMs?: number;
-}): Promise<OpenAiChatResponse> {
-  const endpoint = `${params.baseUrl}/chat/completions`;
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (params.apiKey) {
-    headers.Authorization = `Bearer ${params.apiKey}`;
-  }
-  if (params.baseUrl.includes('openrouter.ai')) {
-    headers['HTTP-Referer'] = 'http://localhost:5173';
-    headers['X-Title'] = 'QuestPilot Local Companion';
-  }
-
-  const body: Record<string, unknown> = {
-    model: params.model,
-    messages: params.messages,
-    temperature: params.temperature ?? 0.35,
-    max_tokens: params.maxTokens ?? 700,
-  };
-
-  if (params.tools && params.tools.length > 0) {
-    body.tools = params.tools;
-    body.tool_choice = 'auto';
-  }
-
-  if (params.jsonMode) {
-    body.response_format = { type: 'json_object' };
-  }
-
+/** Aborts the upstream model call as soon as the browser hangs up, for example on barge-in. */
+function abortOnDisconnect(res: Response): AbortSignal {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 60_000);
-
-  try {
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-
-    const text = await resp.text();
-    let data: OpenAiChatResponse;
-    try {
-      data = JSON.parse(text) as OpenAiChatResponse;
-    } catch {
-      throw new Error(`Provider returned non-JSON HTTP ${resp.status}: ${text.slice(0, 220)}`);
-    }
-
-    if (!resp.ok) {
-      const errMsg =
-        data.error?.message ||
-        (typeof (data as Record<string, unknown>).message === 'string'
-          ? String((data as Record<string, unknown>).message)
-          : text.slice(0, 260));
-      throw new Error(`HTTP ${resp.status}: ${errMsg}`);
-    }
-
-    return data;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function normalizeYouTubeUrl(rawUrl: string): { normalizedUrl: string; videoId: string | null } {
-  const trimmed = rawUrl.trim();
-  try {
-    const parsed = new URL(trimmed);
-    let id: string | null = null;
-    if (parsed.hostname === 'youtu.be') {
-      id = parsed.pathname.replace(/^\//, '') || null;
-    } else if (parsed.searchParams.get('v')) {
-      id = parsed.searchParams.get('v');
-    } else if (parsed.pathname.startsWith('/embed/')) {
-      id = parsed.pathname.replace('/embed/', '').split('/')[0] || null;
-    }
-    if (id) {
-      return { normalizedUrl: `https://www.youtube.com/watch?v=${id}`, videoId: id };
-    }
-  } catch {
-    // Ignore malformed URL
-  }
-  return { normalizedUrl: trimmed, videoId: null };
-}
-
-// Lightweight zero-CPU YouTube metadata & description/chapter extractor (no ffmpeg/video download!)
-async function fetchYouTubeLightweightContext(videoId: string): Promise<{
-  title: string;
-  author: string;
-  description: string;
-}> {
-  let title = '';
-  let author = '';
-  let description = '';
-
-  try {
-    const oembedResp = await fetch(
-      `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`,
-      { signal: AbortSignal.timeout(8000) },
-    );
-    if (oembedResp.ok) {
-      const oembed = (await oembedResp.json()) as { title?: string; author_name?: string };
-      title = oembed.title || '';
-      author = oembed.author_name || '';
-    }
-  } catch {
-    // Continue gracefully
-  }
-
-  try {
-    const pageResp = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-        'Accept-Language': 'en-US,en;q=0.9',
-      },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (pageResp.ok) {
-      const html = await pageResp.text();
-      const descMatch = html.match(/"shortDescription":"((?:\\.|[^"\\])*)"/);
-      if (descMatch && descMatch[1]) {
-        description = JSON.parse(`"${descMatch[1]}"`) as string;
-      }
-      if (!title) {
-        const titleMatch = html.match(/<title>(.*?)<\/title>/i);
-        if (titleMatch) title = titleMatch[1].replace(/\s*-\s*YouTube$/i, '').trim();
-      }
-    }
-  } catch {
-    // Optional metadata scrape fallback
-  }
-
-  return { title, author, description: description.slice(0, 12_000) };
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+  return controller.signal;
 }
 
 app.get('/api/status', (_req: Request, res: Response) => {
@@ -339,8 +199,85 @@ app.get('/api/status', (_req: Request, res: Response) => {
     ok: true,
     mode: 'local-eco-tier',
     envKeysPresent,
+    elevenLabsReady: Boolean((process.env[ELEVENLABS_KEY_ENV] || '').trim()),
     providers: PROVIDER_ORDER.map((id) => PROVIDER_PRESETS[id]),
   });
+});
+
+// Looks for Ollama and LM Studio on this PC only; the addresses are fixed.
+app.get('/api/ollama-models', async (_req: Request, res: Response) => {
+  res.json(await detectLocalModels());
+});
+
+// Saves a key to .env so it survives restarts. Only runs when the user presses the button.
+app.post('/api/save-env-key', async (req: Request, res: Response) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const providerId = String(body.providerId || '');
+  const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+
+  if (providerId !== 'elevenlabs' && !Object.hasOwn(PROVIDER_PRESETS, providerId)) {
+    res.status(400).json({ ok: false, error: 'Unknown provider.' });
+    return;
+  }
+  if (!isSafeKeyValue(apiKey)) {
+    res.status(400).json({
+      ok: false,
+      error: 'That does not look like an API key. Check for spaces or missing characters.',
+    });
+    return;
+  }
+
+  const envVar =
+    providerId === 'elevenlabs'
+      ? ELEVENLABS_KEY_ENV
+      : PROVIDER_PRESETS[providerId as ProviderId].keyEnvVars[0];
+  try {
+    await saveEnvKey(ENV_PATH, envVar, apiKey);
+    process.env[envVar] = apiKey;
+    res.json({ ok: true, envVar });
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException).code || 'unknown error';
+    res.status(500).json({ ok: false, error: `Could not write .env (${code}).` });
+  }
+});
+
+function requireElevenLabsKey(): string {
+  const apiKey = (process.env[ELEVENLABS_KEY_ENV] || '').trim();
+  if (!apiKey) throw new ProviderError(401, 'Add your ElevenLabs API key in Settings first.');
+  return apiKey;
+}
+
+app.get('/api/elevenlabs-voices', async (_req: Request, res: Response) => {
+  try {
+    res.json({ voices: await listVoices(requireElevenLabsKey()) });
+  } catch (err: unknown) {
+    sendError(res, err, 'Could not load ElevenLabs voices.');
+  }
+});
+
+// Turns one sentence into MP3 audio. The key stays on this side of the proxy.
+app.post('/api/speak', async (req: Request, res: Response) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  if (!text) {
+    res.status(400).json({ error: 'Nothing to say.' });
+    return;
+  }
+  try {
+    const speech = await synthesizeSpeech({
+      apiKey: requireElevenLabsKey(),
+      text,
+      voiceId: String(body.voiceId || ''),
+      modelId: String(body.modelId || ''),
+      previousText: String(body.previousText || ''),
+      signal: abortOnDisconnect(res),
+    });
+    const audio = Buffer.from(await speech.arrayBuffer());
+    res.type('audio/mpeg').send(audio);
+  } catch (err: unknown) {
+    if (res.destroyed) return;
+    sendError(res, err instanceof ProviderError ? err : new ProviderError(502, 'ElevenLabs could not be reached.'), 'Speech failed.');
+  }
 });
 
 app.post('/api/verify-provider', async (req: Request, res: Response) => {
@@ -354,161 +291,276 @@ app.post('/api/verify-provider', async (req: Request, res: Response) => {
       return;
     }
 
-    const resp = await callOpenAiCompatibleChat({
-      baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
-      model: cfg.model,
+    // Testing the connection is also how to re-check a model whose abilities have changed.
+    forgetModelProfile(cfg.baseUrl, cfg.model);
+    forgetCooldown(cfg.baseUrl, cfg.model);
+    const result = await runChatWithFallback({
+      ...cfg,
       messages: [{ role: 'user', content: 'Reply with OK.' }],
       maxTokens: 16,
       temperature: 0,
-      timeoutMs: 20_000,
-    });
-
-    const reply = extractAssistantText(resp.choices?.[0]?.message?.content) || 'OK';
+      // A local model may still have to load from disk.
+      timeoutMs: cfg.preset.requiresApiKey ? 30_000 : 120_000,
+      signal: abortOnDisconnect(res),
+    }, fallbackPlan(cfg, 10_000));
     res.json({
       ok: true,
       providerId: cfg.providerId,
-      model: cfg.model,
-      reply,
+      model: result.model,
+      fallbackFrom: result.fallbackFrom,
+      fallbackReason: result.fallbackReason,
+      reply: result.text || 'OK',
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Provider verification failed.';
-    res.status(401).json({ ok: false, error: message });
+    sendError(res, err, 'Provider verification failed.');
   }
 });
 
-// Unified ultra-low-CPU Co-Pilot turn (handles live voice questions, typed prompts, and autonomous screen watch checks)
-app.post('/api/copilot-turn', async (req: Request, res: Response) => {
-  try {
-    const body = (req.body || {}) as Record<string, unknown>;
-    const cfg = resolveProviderConfig(req, body);
+/** Finished objectives shrink to one line each, which keeps the prompt short on every turn. */
+function compactRoadmap(raw: unknown): string {
+  const roadmap = (raw || {}) as Record<string, unknown>;
+  const milestones = Array.isArray(roadmap.milestones)
+    ? (roadmap.milestones as Array<Record<string, unknown>>)
+    : [];
+  return JSON.stringify({
+    game: roadmap.game_title,
+    region: roadmap.region_or_chapter,
+    tips: roadmap.completion_tips,
+    milestones: milestones.map((m) =>
+      m.status === 'completed'
+        ? { id: m.id, title: m.title, status: m.status }
+        : {
+            id: m.id,
+            timestamp_sec: m.timestamp_sec,
+            title: m.title,
+            category: m.category,
+            is_missable: m.is_missable,
+            warning: m.point_of_no_return_warning,
+            location: m.location,
+            visual_cues: m.visual_cues,
+            action_steps: m.action_steps,
+            status: m.status,
+          },
+    ),
+  });
+}
 
-    if (cfg.preset.requiresApiKey && !cfg.apiKey) {
-      res.status(401).json({
-        error: `Missing API key for ${cfg.preset.name}. Open Provider Settings to enter your ${cfg.preset.shortName} API key (or switch to Local Ollama).`,
+/** Models re-tick finished objectives when they still see them on screen; that is not news. */
+function dropUnchangedStatuses(calls: ToolCall[], rawRoadmap: unknown): ToolCall[] {
+  const { milestones } = (rawRoadmap || {}) as { milestones?: Array<Record<string, unknown>> };
+  if (!Array.isArray(milestones)) return calls;
+  return calls.filter((call) => {
+    if (call.name !== 'mark_objective_status') return true;
+    const milestone = milestones.find((m) => m.id === call.arguments.milestone_id);
+    return !milestone || milestone.status !== call.arguments.status;
+  });
+}
+
+const NO_ALERT = /^[\s"'`*[(]*NO_ALERT\b/i;
+
+/**
+ * One co-pilot turn: a spoken or typed question, or an automatic screen check.
+ * With `stream: true` the reply is Server-Sent Events: `delta` (text), `reset` (drop the text so
+ * far), then `done` (full result) or `error`. Otherwise it is one JSON object shaped like `done`.
+ */
+app.post('/api/copilot-turn', async (req: Request, res: Response) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const cfg = resolveProviderConfig(req, body);
+
+  if (cfg.preset.requiresApiKey && !cfg.apiKey) {
+    res.status(401).json({
+      error: `Missing API key for ${cfg.preset.name}. Open Provider Settings to enter your ${cfg.preset.shortName} API key (or switch to Local Ollama).`,
+    });
+    return;
+  }
+
+  const isWatch = body.mode === 'autonomous_watch';
+  const wantsStream = body.stream === true;
+  const userMessage = typeof body.userMessage === 'string' ? body.userMessage.trim() : '';
+  const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+  const currentVideoTimeSec = Math.round(Number(body.currentVideoTimeSec || 0));
+  const history = Array.isArray(body.history)
+    ? (body.history as Array<{ role: string; content: string }>).slice(-6)
+    : [];
+
+  const systemPrompt = [
+    'You are QuestPilot, a low-latency 100% completionist video game AI co-pilot.',
+    'You cross-reference the player live gameplay screen against a timestamped playthrough roadmap running in the background.',
+    '',
+    'RULES:',
+    '1. CONCISE TACTICAL VOICE: Your reply is read aloud. Use 1-3 short plain sentences with no markdown, so you never talk over gameplay unnecessarily.',
+    '2. MISSABLE PROTECTION: If you see the player near an uncompleted `is_missable: true` milestone or point of no return, warn them immediately and call `trigger_hud_alert` with urgency="critical_missable".',
+    '3. CHECKLIST & VIDEO SYNC: Call `mark_objective_status` when an objective is visually confirmed done or started. Call `seek_walkthrough_video` when the player asks to jump/rewind the background guide.',
+    isWatch
+      ? '4. SILENT WATCH PROTOCOL: This is an automated eco screen check. ONLY speak or call a tool if you spot an uncompleted missable nearby, a hidden secret/collectible visible on screen, or a milestone just completed. If nothing urgent is happening, reply with the exact token `NO_ALERT` and nothing else.'
+      : '4. INTERACTIVE PROTOCOL: Always answer the player question in words first, using their current screen and the 100% roadmap. Tool calls are extras in the same reply and never replace the spoken answer, not even for a missable warning.',
+    '',
+    `ACTIVE 100% ROADMAP:\n${compactRoadmap(body.roadmap)}`,
+    `CURRENT BACKGROUND VIDEO TIME: ${currentVideoTimeSec}s`,
+  ].join('\n');
+
+  const promptText = isWatch
+    ? 'Inspect this current gameplay frame against my remaining 100% milestones. Reply `NO_ALERT` unless there is an actionable missable warning, secret/collectible right here, or completed milestone to check off.'
+    : userMessage ||
+      'Look at my current gameplay screen and tell me what I should do next for 100% completion.';
+
+  const messages: ChatMessage[] = [
+    { role: 'system', content: systemPrompt },
+    ...history.map((h): ChatMessage => ({
+      role: h.role === 'assistant' ? 'assistant' : 'user',
+      content: String(h.content),
+    })),
+    {
+      role: 'user',
+      content: imageBase64
+        ? [
+            { type: 'text', text: promptText },
+            { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${imageBase64}` } },
+          ]
+        : promptText,
+    },
+  ];
+
+  const send = (event: string, data: unknown) => {
+    if (!res.headersSent) {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'X-Accel-Buffering': 'no',
       });
+    }
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  const finish = (result: Record<string, unknown>) => {
+    const payload = { model: cfg.model, ...result, providerId: cfg.providerId };
+    if (wantsStream) {
+      send('done', payload);
+      res.end();
+    } else {
+      res.json(payload);
+    }
+  };
+  const nothingToReport = { replyText: '', isNoAlert: true, toolCalls: [] };
+
+  // An automatic check is pointless without sight, so do not spend a request on it.
+  if (isWatch && imageBase64 && isKnownBlind(cfg.baseUrl, cfg.model)) {
+    finish({ ...nothingToReport, missing: ['vision'] });
+    return;
+  }
+
+  // Hold back the opening of an automatic check until it can no longer turn out to be NO_ALERT.
+  let held = '';
+  let isHolding = isWatch;
+  const onText = (text: string) => {
+    if (!isHolding) {
+      send('delta', { text });
       return;
     }
+    held += text;
+    const opening = held.replace(/^[\s"'`*[(]+/, '').toUpperCase();
+    if ('NO_ALERT'.startsWith(opening) || opening.startsWith('NO_ALERT')) return;
+    isHolding = false;
+    send('delta', { text: held });
+  };
+  const onReset = () => {
+    held = '';
+    isHolding = isWatch;
+    if (res.headersSent) send('reset', {});
+  };
 
-    const mode = body.mode === 'autonomous_watch' ? 'autonomous_watch' : 'interactive';
-    const userMessage = typeof body.userMessage === 'string' ? body.userMessage.trim() : '';
-    const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
-    const currentVideoTimeSec = Math.round(Number(body.currentVideoTimeSec || 0));
-    const roadmap = body.roadmap as Record<string, unknown> | undefined;
-    const history = Array.isArray(body.history)
-      ? (body.history as Array<{ role: string; content: string }>).slice(-6)
-      : [];
+  try {
+    const result = await runChatWithFallback({
+      ...cfg,
+      messages,
+      tools: CO_PILOT_TOOLS,
+      maxTokens: isWatch ? 220 : 380,
+      temperature: isWatch ? 0.2 : 0.4,
+      requireVision: isWatch,
+      timeoutMs: cfg.preset.requiresApiKey ? 60_000 : 180_000,
+      signal: abortOnDisconnect(res),
+      ...(wantsStream ? { onText, onReset } : {}),
+    }, fallbackPlan(cfg, 10_000));
 
-    const systemPrompt = [
-      'You are QuestPilot, a low-latency 100% completionist video game AI co-pilot.',
-      'You cross-reference the player live gameplay screen against a timestamped playthrough roadmap running in the background.',
-      '',
-      'RULES:',
-      '1. CONCISE TACTICAL VOICE: Keep spoken replies crisp (1-3 short sentences) so you never talk over gameplay unnecessarily.',
-      '2. MISSABLE PROTECTION: If you see the player near an uncompleted `is_missable: true` milestone or point of no return, warn them immediately and call `trigger_hud_alert` with urgency="critical_missable".',
-      '3. CHECKLIST & VIDEO SYNC: Call `mark_objective_status` when an objective is visually confirmed done or started. Call `seek_walkthrough_video` when the player asks to jump/rewind the background guide.',
-      mode === 'autonomous_watch'
-        ? '4. SILENT WATCH PROTOCOL: This is an automated eco screen check. ONLY speak or call a tool if you spot an uncompleted missable nearby, a hidden secret/collectible visible on screen, or a milestone just completed. If nothing urgent is happening, reply with the exact token `NO_ALERT` and nothing else.'
-        : '4. INTERACTIVE PROTOCOL: Directly answer the player question using both their current screen and the 100% roadmap.',
-      '',
-      `CURRENT BACKGROUND VIDEO TIME: ${currentVideoTimeSec}s`,
-      `ACTIVE 100% ROADMAP:\n${JSON.stringify(roadmap || {}, null, 2)}`,
-    ].join('\n');
-
-    const userContentParts: Array<Record<string, unknown>> = [];
-    const promptText =
-      mode === 'autonomous_watch'
-        ? 'Inspect this current gameplay frame against my remaining 100% milestones. Reply `NO_ALERT` unless there is an actionable missable warning, secret/collectible right here, or completed milestone to check off.'
-        : userMessage || 'Look at my current gameplay screen and tell me what I should do next for 100% completion.';
-
-    userContentParts.push({ type: 'text', text: promptText });
-
-    if (imageBase64) {
-      userContentParts.push({
-        type: 'image_url',
-        image_url: {
-          url: `data:image/jpeg;base64,${imageBase64}`,
-        },
-      });
+    const saysNoAlert = !result.text || NO_ALERT.test(result.text);
+    const toolCalls = isWatch
+      ? dropUnchangedStatuses(result.toolCalls, body.roadmap)
+      : result.toolCalls;
+    if (!isWatch && !result.text && result.toolCalls.length === 0) {
+      throw new ProviderError(
+        502,
+        `${result.model} returned an empty reply. A faster, non-reasoning model may work better.`,
+      );
     }
-
-    const messages: Array<Record<string, unknown>> = [
-      { role: 'system', content: systemPrompt },
-      ...history.map((h) => ({
-        role: h.role === 'assistant' ? 'assistant' : 'user',
-        content: h.content,
-      })),
-      {
-        role: 'user',
-        content: imageBase64 ? userContentParts : promptText,
-      },
-    ];
-
-    // Some smaller local models reject `tools`; retry cleanly without tools if provider returns 400
-    let data: OpenAiChatResponse;
-    try {
-      data = await callOpenAiCompatibleChat({
-        baseUrl: cfg.baseUrl,
-        apiKey: cfg.apiKey,
-        model: cfg.model,
-        messages,
-        tools: CO_PILOT_OPENAI_TOOLS,
-        maxTokens: mode === 'autonomous_watch' ? 220 : 380,
-        temperature: mode === 'autonomous_watch' ? 0.2 : 0.4,
-      });
-    } catch (firstErr: unknown) {
-      const msg = firstErr instanceof Error ? firstErr.message : '';
-      if (msg.includes('HTTP 400') && /tool|function/i.test(msg)) {
-        data = await callOpenAiCompatibleChat({
-          baseUrl: cfg.baseUrl,
-          apiKey: cfg.apiKey,
-          model: cfg.model,
-          messages,
-          maxTokens: mode === 'autonomous_watch' ? 220 : 380,
-          temperature: mode === 'autonomous_watch' ? 0.2 : 0.4,
-        });
-      } else {
-        throw firstErr;
-      }
-    }
-
-    const choiceMsg = data.choices?.[0]?.message;
-    const rawReplyText = extractAssistantText(choiceMsg?.content);
-    const toolCalls = (choiceMsg?.tool_calls || []).map((tc) => {
-      let parsedArgs: Record<string, unknown> = {};
-      try {
-        parsedArgs = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>;
-      } catch {
-        parsedArgs = {};
-      }
-      return {
-        id: tc.id,
-        name: tc.function.name,
-        arguments: parsedArgs,
-      };
-    });
-
-    const isNoAlert =
-      mode === 'autonomous_watch' &&
-      toolCalls.length === 0 &&
-      (!rawReplyText || /^NO_ALERT\b/i.test(rawReplyText.trim()));
-
-    res.json({
-      replyText: isNoAlert ? '' : rawReplyText,
-      isNoAlert,
+    finish({
+      replyText: isWatch && saysNoAlert ? '' : result.text,
+      isNoAlert: isWatch && saysNoAlert && toolCalls.length === 0,
       toolCalls,
-      providerId: cfg.providerId,
-      model: cfg.model,
-      usage: data.usage,
+      missing: result.missing,
+      usage: result.usage,
+      model: result.model,
+      fallbackFrom: result.fallbackFrom,
+      fallbackReason: result.fallbackReason,
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Co-Pilot turn failed.';
-    console.error('[copilot-turn error]', err);
-    res.status(500).json({ error: message });
+    if (res.destroyed) return;
+    if (err instanceof NoVisionError) {
+      finish({ ...nothingToReport, missing: ['vision'] });
+    } else if (res.headersSent) {
+      send('error', { error: err instanceof Error ? err.message : 'Co-Pilot turn failed.' });
+      res.end();
+    } else {
+      sendError(res, err, 'Co-Pilot turn failed.');
+    }
   }
 });
 
-// Low-CPU Walkthrough Roadmap Extractor (works with Qwen, Kimi, Nemotron, Ollama, OpenRouter, Gemini)
+const ROADMAP_SCHEMA = [
+  'Return ONLY a valid JSON object matching this exact structure (no markdown commentary outside JSON):',
+  '{',
+  '  "game_title": "string",',
+  '  "region_or_chapter": "string",',
+  '  "overview": "2-3 sentence 100% route summary",',
+  '  "completion_tips": ["3-5 concise 100% completion tips"],',
+  '  "milestones": [',
+  '    {',
+  '      "id": "m-01",',
+  '      "timestamp_label": "07:32 (copy the time as written in the source, do not convert it)",',
+  '      "title": "Concise quest/collectible/secret name",',
+  '      "category": "main_quest | side_quest | collectible | missable | achievement | secret",',
+  '      "is_missable": true,',
+  '      "point_of_no_return_warning": "Optional warning if missable",',
+  '      "location": "In-game landmark or area",',
+  '      "visual_cues": "Distinctive landmarks/UI cues a vision AI can spot on screen",',
+  '      "action_steps": "Clear 1-3 sentence instructions"',
+  '    }',
+  '  ]',
+  '}',
+].join('\n');
+
+function describeYouTubeVideo(video: YouTubeContext): string {
+  const facts = [
+    `YouTube Video Title: ${video.title || 'Unknown'}`,
+    `Channel: ${video.author || 'Unknown'}`,
+    video.durationSec > 0 ? `Video Length: ${formatTimecode(video.durationSec)}` : '',
+    `Video Description:\n${video.description || '(empty)'}`,
+  ];
+  if (video.timingSource === 'chapters') {
+    facts.push('Take every timestamp from the chapter list in the description.');
+  } else if (video.timingSource === 'captions') {
+    facts.push(
+      `Timed Captions (each line starts with its [time]; long videos are condensed):\n${video.transcript}`,
+      'Take every timestamp from the caption line where that quest, item or warning is reached. Do not estimate.',
+      'Cover the whole video from start to end, with a separate milestone for every quest, collectible, item, secret and optional enemy it shows.',
+    );
+  } else {
+    facts.push(
+      'No chapters or captions are available. List only objectives you are confident belong to this section, in order, with approximate timestamps inside the video length.',
+    );
+  }
+  return facts.filter(Boolean).join('\n');
+}
+
+// Low-CPU walkthrough indexer: text and sparse keyframes only, no video download.
 app.post('/api/analyze-walkthrough', async (req: Request, res: Response) => {
   try {
     const body = (req.body || {}) as Record<string, unknown>;
@@ -521,15 +573,19 @@ app.post('/api/analyze-walkthrough', async (req: Request, res: Response) => {
       return;
     }
 
-    const youtubeUrl = typeof body.youtubeUrl === 'string' ? body.youtubeUrl.trim() : '';
-    const notesText = typeof body.notesText === 'string' ? body.notesText.trim() : '';
-    const gameTitle = typeof body.gameTitle === 'string' ? body.gameTitle.trim() : '';
-    const focusNotes = typeof body.focusNotes === 'string' ? body.focusNotes.trim() : '';
-    const sourceFilename =
-      typeof body.sourceFilename === 'string' ? body.sourceFilename.trim() : undefined;
-    const sampledFrames = Array.isArray(body.sampledFrames)
-      ? (body.sampledFrames as Array<{ timestampSec: number; imageBase64: string }>).slice(0, 10)
-      : [];
+    const readText = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
+    const youtubeUrl = readText(body.youtubeUrl);
+    const notesText = readText(body.notesText);
+    const gameTitle = readText(body.gameTitle);
+    const focusNotes = readText(body.focusNotes);
+    const sourceFilename = readText(body.sourceFilename) || undefined;
+    const sampledFrames = (
+      Array.isArray(body.sampledFrames)
+        ? (body.sampledFrames as Array<{ timestampSec: number; imageBase64: string }>)
+        : []
+    )
+      .filter((f) => f?.imageBase64)
+      .slice(0, 10);
 
     if (!youtubeUrl && !notesText && sampledFrames.length === 0) {
       res.status(400).json({
@@ -539,207 +595,101 @@ app.post('/api/analyze-walkthrough', async (req: Request, res: Response) => {
       return;
     }
 
-    let ytMeta: { title: string; author: string; description: string } | null = null;
-    let normalizedYtUrl: string | undefined;
-
+    let video: YouTubeContext | null = null;
+    let sourceUrl: string | undefined;
     if (youtubeUrl) {
-      const { normalizedUrl, videoId } = normalizeYouTubeUrl(youtubeUrl);
-      normalizedYtUrl = normalizedUrl;
-      if (videoId) {
-        ytMeta = await fetchYouTubeLightweightContext(videoId);
+      const videoId = extractYouTubeId(youtubeUrl);
+      if (!videoId) {
+        res.status(400).json({ error: 'That is not a YouTube video link.' });
+        return;
       }
+      sourceUrl = `https://www.youtube.com/watch?v=${videoId}`;
+      // Local models usually run with a small context window.
+      video = await fetchYouTubeLightweightContext(
+        videoId,
+        cfg.preset.requiresApiKey ? 48_000 : 12_000,
+      );
     }
 
-    const schemaInstruction = [
-      'Return ONLY a valid JSON object matching this exact structure (no markdown commentary outside JSON):',
-      '{',
-      '  "game_title": "string",',
-      '  "region_or_chapter": "string",',
-      '  "overview": "2-3 sentence 100% route summary",',
-      '  "completion_tips": ["3-5 concise 100% completion tips"],',
-      '  "milestones": [',
-      '    {',
-      '      "id": "m-01",',
-      '      "timestamp_sec": 45,',
-      '      "timestamp_label": "00:45",',
-      '      "title": "Concise quest/collectible/secret name",',
-      '      "category": "main_quest | side_quest | collectible | missable | achievement | secret",',
-      '      "is_missable": true,',
-      '      "point_of_no_return_warning": "Optional warning if missable",',
-      '      "location": "In-game landmark or area",',
-      '      "visual_cues": "Distinctive landmarks/UI cues a vision AI can spot on screen",',
-      '      "action_steps": "Clear 1-3 sentence instructions"',
-      '    }',
-      '  ]',
-      '}',
-    ].join('\n');
-
-    const contextSections: string[] = [
+    const promptText = [
       'You are an expert 100% completionist video game walkthrough analyst.',
       'Build an accurate, chronological 100% completion roadmap containing main quests, side quests, collectibles, secrets, achievements, and MISSABLE point-of-no-return warnings.',
-    ];
+      gameTitle && `Game Title Hint: ${gameTitle}`,
+      focusNotes && `Focus Instructions: ${focusNotes}`,
+      video && describeYouTubeVideo(video),
+      notesText && `Walkthrough Transcript / Timestamps / Guide Text:\n${notesText.slice(0, 18_000)}`,
+      sampledFrames.length > 0 &&
+        `Attached are ${sampledFrames.length} chronological keyframes sampled from the local playthrough video at timestamps ${sampledFrames.map((f) => formatTimecode(Math.round(f.timestampSec))).join(', ')}. Analyze each scene and map quests, collectibles, visual landmarks, and missable warnings to these timestamps.`,
+      ROADMAP_SCHEMA,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
 
-    if (gameTitle) contextSections.push(`Game Title Hint: ${gameTitle}`);
-    if (focusNotes) contextSections.push(`Focus Instructions: ${focusNotes}`);
+    const result = await runChatWithFallback({
+      ...cfg,
+      messages: [
+        {
+          role: 'user',
+          content:
+            sampledFrames.length > 0
+              ? [
+                  { type: 'text', text: promptText },
+                  ...sampledFrames.flatMap((f) => [
+                    { type: 'text', text: `[Keyframe at ${formatTimecode(Math.round(f.timestampSec))}]` },
+                    {
+                      type: 'image_url',
+                      image_url: { url: `data:image/jpeg;base64,${f.imageBase64}` },
+                    },
+                  ]),
+                ]
+              : promptText,
+        },
+      ],
+      maxTokens: 6000,
+      temperature: 0.25,
+      jsonMode: true,
+      requireVision: true,
+      timeoutMs: 180_000,
+      signal: abortOnDisconnect(res),
+      // Streaming keeps long generations from hitting a gateway's idle timeout.
+      onText: () => {},
+    }, fallbackPlan(cfg, 30_000));
 
-    if (ytMeta) {
-      contextSections.push(
-        `YouTube Video Title: ${ytMeta.title || 'Unknown'}\nChannel: ${ytMeta.author || 'Unknown'}\nVideo Description & Chapters:\n${ytMeta.description || '(No chapters in description—infer key chronological milestones for this game section and map realistic timestamps.)'}`,
-      );
+    const parsed = extractJsonObject(result.text);
+    const milestones = normalizeMilestones(parsed.milestones, video?.durationSec);
+    if (milestones.length === 0) {
+      throw new ProviderError(502, `${cfg.preset.shortName} found no objectives in this source.`);
     }
-
-    if (notesText) {
-      contextSections.push(`Walkthrough Transcript / Timestamps / Guide Text:\n${notesText.slice(0, 18_000)}`);
-    }
-
-    if (sampledFrames.length > 0) {
-      contextSections.push(
-        `Attached are ${sampledFrames.length} chronological keyframes sampled from the local playthrough video at timestamps (seconds): ${sampledFrames.map((f) => `${Math.round(f.timestampSec)}s`).join(', ')}. Analyze each scene and map quests, collectibles, visual landmarks, and missable warnings to these timestamps.`,
-      );
-    }
-
-    contextSections.push(schemaInstruction);
-
-    const userContent: Array<Record<string, unknown>> = [
-      { type: 'text', text: contextSections.join('\n\n') },
-    ];
-
-    for (const frame of sampledFrames) {
-      if (frame.imageBase64) {
-        userContent.push({
-          type: 'text',
-          text: `[Keyframe at ${Math.round(frame.timestampSec)}s]`,
-        });
-        userContent.push({
-          type: 'image_url',
-          image_url: {
-            url: `data:image/jpeg;base64,${frame.imageBase64}`,
-          },
-        });
-      }
-    }
-
-    let data: OpenAiChatResponse;
-    try {
-      data = await callOpenAiCompatibleChat({
-        baseUrl: cfg.baseUrl,
-        apiKey: cfg.apiKey,
-        model: cfg.model,
-        messages: [
-          {
-            role: 'user',
-            content: sampledFrames.length > 0 ? userContent : contextSections.join('\n\n'),
-          },
-        ],
-        maxTokens: 2800,
-        temperature: 0.25,
-        jsonMode: true,
-        timeoutMs: 120_000,
-      });
-    } catch (firstErr: unknown) {
-      const msg = firstErr instanceof Error ? firstErr.message : '';
-      if (msg.includes('HTTP 400') && /response_format|json_object/i.test(msg)) {
-        data = await callOpenAiCompatibleChat({
-          baseUrl: cfg.baseUrl,
-          apiKey: cfg.apiKey,
-          model: cfg.model,
-          messages: [
-            {
-              role: 'user',
-              content: sampledFrames.length > 0 ? userContent : contextSections.join('\n\n'),
-            },
-          ],
-          maxTokens: 2800,
-          temperature: 0.25,
-          jsonMode: false,
-          timeoutMs: 120_000,
-        });
-      } else {
-        throw firstErr;
-      }
-    }
-
-    const rawText = extractAssistantText(data.choices?.[0]?.message?.content);
-    if (!rawText) {
-      throw new Error(`${cfg.preset.shortName} returned an empty analysis response.`);
-    }
-
-    const parsed = extractJsonObject(rawText);
-    const validCategories = new Set([
-      'main_quest',
-      'side_quest',
-      'collectible',
-      'missable',
-      'achievement',
-      'secret',
-    ]);
-
-    const milestones = Array.isArray(parsed.milestones)
-      ? parsed.milestones
-          .map((m: Record<string, unknown>, idx: number) => {
-            const sec = Math.max(0, Math.round(Number(m.timestamp_sec) || idx * 45));
-            const mins = Math.floor(sec / 60);
-            const remSecs = sec % 60;
-            const fallbackLabel = `${String(mins).padStart(2, '0')}:${String(remSecs).padStart(2, '0')}`;
-            const rawCat = String(m.category || 'main_quest');
-            return {
-              id:
-                typeof m.id === 'string' && m.id.trim()
-                  ? m.id.trim()
-                  : `m-${String(idx + 1).padStart(2, '0')}`,
-              timestamp_sec: sec,
-              timestamp_label:
-                typeof m.timestamp_label === 'string' && m.timestamp_label.trim()
-                  ? m.timestamp_label.trim()
-                  : fallbackLabel,
-              title: String(m.title || `Objective ${idx + 1}`),
-              category: validCategories.has(rawCat) ? rawCat : 'main_quest',
-              is_missable: Boolean(m.is_missable || rawCat === 'missable'),
-              point_of_no_return_warning:
-                typeof m.point_of_no_return_warning === 'string' && m.point_of_no_return_warning.trim()
-                  ? m.point_of_no_return_warning.trim()
-                  : undefined,
-              location: String(m.location || 'Game Area'),
-              visual_cues: String(m.visual_cues || ''),
-              action_steps: String(m.action_steps || ''),
-              status: 'pending',
-            };
-          })
-          .sort(
-            (a: { timestamp_sec: number }, b: { timestamp_sec: number }) =>
-              a.timestamp_sec - b.timestamp_sec,
-          )
-      : [];
 
     res.json({
       roadmap: {
         id: `rm-${Date.now()}`,
-        game_title: String(parsed.game_title || gameTitle || ytMeta?.title || 'Playthrough Guide'),
+        game_title: String(parsed.game_title || gameTitle || video?.title || 'Playthrough Guide'),
         region_or_chapter: String(parsed.region_or_chapter || '100% Completion Route'),
         overview: String(parsed.overview || ''),
         completion_tips: Array.isArray(parsed.completion_tips)
           ? parsed.completion_tips.map(String)
           : [],
-        source_type: youtubeUrl
-          ? 'youtube'
-          : sampledFrames.length > 0
-            ? 'local_video'
-            : 'notes',
-        source_url: normalizedYtUrl,
+        source_type: youtubeUrl ? 'youtube' : sampledFrames.length > 0 ? 'local_video' : 'notes',
+        source_url: sourceUrl,
         source_filename: sourceFilename,
         milestones,
         analyzed_at: new Date().toISOString(),
       },
+      timingSource: video?.timingSource,
       providerId: cfg.providerId,
-      model: cfg.model,
+      model: result.model,
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Walkthrough analysis failed.';
-    console.error('[analyze-walkthrough error]', err);
-    res.status(500).json({ error: message });
+    if (res.destroyed) return;
+    sendError(res, err, 'Walkthrough analysis failed.');
   }
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[QuestPilot Local Eco API] Listening on http://localhost:${PORT}`);
+app.listen(PORT, HOST, (err?: Error) => {
+  if (err) {
+    console.error(`[QuestPilot Local Eco API] Could not start on ${HOST}:${PORT}: ${err.message}`);
+    process.exit(1);
+  }
+  console.log(`[QuestPilot Local Eco API] Listening on http://${HOST}:${PORT}`);
 });

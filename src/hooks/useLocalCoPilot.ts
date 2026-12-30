@@ -2,12 +2,29 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { PROVIDER_PRESETS } from '../data/providers';
 import type {
   CpuProfile,
-  HudAlert,
-  ObjectiveStatus,
   ProviderConfig,
   TranscriptEntry,
   WalkthroughRoadmap,
 } from '../types/roadmap';
+import { streamCopilotTurn } from '../utils/copilotClient';
+import {
+  createWatchBackoff,
+  DIFF_HEIGHT,
+  DIFF_PIXELS,
+  DIFF_WIDTH,
+  diffPercent,
+  diffSourceRect,
+  effectiveThreshold,
+  isMajorSceneChange,
+  writeLuma,
+} from '../utils/pixelDiff';
+import { listenForPushToTalk } from '../utils/pushToTalk';
+import { createSentenceChunker } from '../utils/sentences';
+import { createBargeInDetector } from '../utils/bargeInDetector';
+import type { NeuralVoiceStatus } from '../utils/kokoroClient';
+import { createSpeechQueue, type VoiceConfig } from '../utils/speechQueue';
+import { createSteadyTimer } from '../utils/steadyTimer';
+import { executeToolCalls, type ToolCallbacks } from '../utils/toolCalls';
 
 export type MicMode = 'open_mic' | 'push_to_talk' | 'muted';
 export type ScreenSourceMode = 'none' | 'display_share' | 'demo_simulation';
@@ -43,29 +60,37 @@ interface SpeechRecognitionLike {
   abort: () => void;
 }
 
-interface UseLocalCoPilotOptions {
+interface UseLocalCoPilotOptions extends ToolCallbacks {
   roadmap: WalkthroughRoadmap;
   providerConfig: ProviderConfig;
   cpuProfile: CpuProfile;
+  diffSensitivity: number;
+  ignoreHudEdges: boolean;
   proactiveAlerts: boolean;
   ttsEnabled: boolean;
+  voiceConfig: VoiceConfig;
+  /** Silero VAD: speaking stops the voice, whichever microphone mode is on. */
+  vadBargeIn: boolean;
   currentVideoTimeSec: number;
-  onUpdateMilestoneStatus: (
-    milestoneId: string,
-    status: ObjectiveStatus,
-    note?: string,
-  ) => void;
-  onSeekVideo: (timestampSec: number, autoPlay?: boolean, reason?: string) => void;
-  onControlPlayback: (action: 'pause' | 'play') => void;
-  onPushAlert: (alert: Omit<HudAlert, 'id' | 'createdAt'>) => void;
 }
+
+interface ActiveTurn {
+  controller: AbortController;
+  mode: 'interactive' | 'autonomous_watch';
+  userMessage: string;
+  hasReply: boolean;
+  /** The player spoke over this reply: keep showing it, stop reading it aloud. */
+  isSilenced: boolean;
+}
+
+type TurnOutcome = 'replied' | 'no_alert' | 'blind' | 'failed' | 'superseded';
 
 interface ChatHistoryTurn {
   role: 'user' | 'assistant';
   content: string;
 }
 
-const CPU_PROFILE_SPECS: Record<
+export const CPU_PROFILE_SPECS: Record<
   CpuProfile,
   { intervalMs: number; maxWidth: number; jpegQuality: number; diffThresholdPct: number; label: string }
 > = {
@@ -74,14 +99,14 @@ const CPU_PROFILE_SPECS: Record<
     maxWidth: 512,
     jpegQuality: 0.52,
     diffThresholdPct: 4.0,
-    label: 'Ultra-Low CPU Eco (8s diff-gated · 512px)',
+    label: 'Ultra-Low CPU Eco (8-20s adaptive · 512px)',
   },
   balanced: {
     intervalMs: 4000,
     maxWidth: 640,
     jpegQuality: 0.6,
     diffThresholdPct: 2.5,
-    label: 'Balanced Watch (4s diff-gated · 640px)',
+    label: 'Balanced Watch (4-10s adaptive · 640px)',
   },
   manual_only: {
     intervalMs: 0,
@@ -96,8 +121,12 @@ export function useLocalCoPilot({
   roadmap,
   providerConfig,
   cpuProfile,
+  diffSensitivity,
+  ignoreHudEdges,
   proactiveAlerts,
   ttsEnabled,
+  voiceConfig,
+  vadBargeIn,
   currentVideoTimeSec,
   onUpdateMilestoneStatus,
   onSeekVideo,
@@ -125,22 +154,31 @@ export function useLocalCoPilot({
   const [framesSkippedCount, setFramesSkippedCount] = useState(0);
   const [lastFrameSizeKb, setLastFrameSizeKb] = useState(0);
   const [lastDiffPct, setLastDiffPct] = useState(0);
+  const [watchIntervalMs, setWatchIntervalMs] = useState(0);
+  const [blindModel, setBlindModel] = useState<string | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [transcripts, setTranscripts] = useState<TranscriptEntry[]>([]);
 
   const screenPreviewVideoRef = useRef<HTMLVideoElement | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const watchIntervalRef = useRef<number | null>(null);
   const demoAnimIntervalRef = useRef<number | null>(null);
   const demoImageRef = useRef<HTMLImageElement | null>(null);
   const demoTickRef = useRef(0);
-  const inFlightRef = useRef(false);
+  const turnRef = useRef<ActiveTurn | null>(null);
+  // Bumped whenever a capture starts or stops, so a slow permission prompt cannot revive it.
+  const captureSessionRef = useRef(0);
+  const recognitionRestartRef = useRef<number | undefined>(undefined);
 
   // Reusable tiny offscreen canvases (zero per-tick DOM allocation -> ultra-low GC & CPU)
   const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const encodeCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const prevLumaRef = useRef<Uint8Array | null>(null);
+  // Two fixed buffers that swap roles, so checking a frame allocates nothing.
+  const lumaRef = useRef({
+    current: new Uint8Array(DIFF_PIXELS),
+    previous: new Uint8Array(DIFF_PIXELS),
+    hasPrevious: false,
+  });
   const historyRef = useRef<ChatHistoryTurn[]>([]);
 
   // Mutable refs synchronized outside render (React 19 Compiler compliant)
@@ -148,8 +186,8 @@ export function useLocalCoPilot({
   const micModeRef = useRef(micMode);
   const providerConfigRef = useRef(providerConfig);
   const cpuProfileRef = useRef(cpuProfile);
-  const proactiveRef = useRef(proactiveAlerts);
   const ttsEnabledRef = useRef(ttsEnabled);
+  const diffSettingsRef = useRef({ diffSensitivity, ignoreHudEdges });
   const roadmapRef = useRef(roadmap);
   const videoTimeRef = useRef(currentVideoTimeSec);
   const callbacksRef = useRef({
@@ -164,8 +202,8 @@ export function useLocalCoPilot({
     micModeRef.current = micMode;
     providerConfigRef.current = providerConfig;
     cpuProfileRef.current = cpuProfile;
-    proactiveRef.current = proactiveAlerts;
     ttsEnabledRef.current = ttsEnabled;
+    diffSettingsRef.current = { diffSensitivity, ignoreHudEdges };
     roadmapRef.current = roadmap;
     videoTimeRef.current = currentVideoTimeSec;
     callbacksRef.current = {
@@ -177,13 +215,14 @@ export function useLocalCoPilot({
   }, [
     cpuProfile,
     currentVideoTimeSec,
+    diffSensitivity,
+    ignoreHudEdges,
     isActive,
     micMode,
     onControlPlayback,
     onPushAlert,
     onSeekVideo,
     onUpdateMilestoneStatus,
-    proactiveAlerts,
     providerConfig,
     roadmap,
     ttsEnabled,
@@ -210,276 +249,318 @@ export function useLocalCoPilot({
     [],
   );
 
-  // Hardware/OS zero-CPU TTS with instant barge-in cancellation
-  const cancelSpeech = useCallback(() => {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
+  const removeTranscript = useCallback((id: string) => {
+    setTranscripts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const speakText = useCallback(
-    (text: string) => {
-      if (!ttsEnabledRef.current || !text.trim()) return;
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  const settleActivity = useCallback(() => {
+    setAgentActivity(
+      turnRef.current?.mode === 'interactive'
+        ? 'thinking'
+        : isActiveRef.current
+          ? 'listening'
+          : 'idle',
+    );
+  }, []);
 
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(text);
-      utter.rate = 1.08;
-      utter.pitch = 1.0;
-      utter.onstart = () => setAgentActivity('speaking');
-      utter.onend = () => {
-        setAgentActivity(isActiveRef.current ? 'listening' : 'idle');
-      };
-      utter.onerror = () => {
-        setAgentActivity(isActiveRef.current ? 'listening' : 'idle');
-      };
-      window.speechSynthesis.speak(utter);
-    },
-    [],
-  );
+  const [neuralStatus, setNeuralStatus] = useState<NeuralVoiceStatus>({ state: 'off' });
+  const [speech] = useState(createSpeechQueue);
+  useEffect(() => {
+    speech.listen({
+      onStart: () => setAgentActivity('speaking'),
+      onIdle: settleActivity,
+      onProblem: (message) =>
+        appendTranscript(
+          'system',
+          `${message} Using the browser voice instead.`,
+          true,
+          'voice-problem',
+        ),
+      onNeuralStatus: setNeuralStatus,
+    });
+  }, [appendTranscript, settleActivity, speech]);
+  useEffect(() => {
+    speech.configure(voiceConfig);
+  }, [speech, voiceConfig]);
+  useEffect(() => {
+    if (isActive && ttsEnabled) void speech.warmUp();
+  }, [isActive, speech, ttsEnabled, voiceConfig]);
+  useEffect(() => () => speech.dispose(), [speech]);
 
-  const executeToolCalls = useCallback(
-    (
-      toolCalls: Array<{
-        id: string;
-        name: string;
-        arguments: Record<string, unknown>;
-      }>,
-    ) => {
-      const cbs = callbacksRef.current;
-      for (const tc of toolCalls) {
-        const args = tc.arguments || {};
-        if (tc.name === 'mark_objective_status') {
-          const milestoneId = String(args.milestone_id || '');
-          const rawStatus = String(args.status || 'completed');
-          const status: ObjectiveStatus =
-            rawStatus === 'pending' ||
-            rawStatus === 'in_progress' ||
-            rawStatus === 'completed' ||
-            rawStatus === 'missed'
-              ? rawStatus
-              : 'completed';
-          const note = typeof args.note === 'string' ? args.note : undefined;
-          if (milestoneId) cbs.onUpdateMilestoneStatus(milestoneId, status, note);
-        } else if (tc.name === 'seek_walkthrough_video') {
-          const timestampSec = Math.max(0, Math.round(Number(args.timestamp_sec) || 0));
-          const autoPlay = args.auto_play !== false;
-          const reason = typeof args.reason === 'string' ? args.reason : undefined;
-          cbs.onSeekVideo(timestampSec, autoPlay, reason);
-        } else if (tc.name === 'control_walkthrough_playback') {
-          cbs.onControlPlayback(args.action === 'pause' ? 'pause' : 'play');
-        } else if (tc.name === 'trigger_hud_alert') {
-          const rawUrgency = String(args.urgency || 'tactical');
-          const urgency: HudAlert['urgency'] =
-            rawUrgency === 'critical_missable' || rawUrgency === 'info' ? rawUrgency : 'tactical';
-          cbs.onPushAlert({
-            milestoneId: typeof args.milestone_id === 'string' ? args.milestone_id : undefined,
-            urgency,
-            title: String(args.title || 'QuestPilot Alert'),
-            message: String(args.message || ''),
-            timestampSec: args.timestamp_sec !== undefined ? Number(args.timestamp_sec) : undefined,
-          });
+  // Only the latest press counts: the first one may still be waiting for the voice to download.
+  const previewRef = useRef(0);
+  const previewVoice = useCallback(() => {
+    speech.cancel();
+    const request = ++previewRef.current;
+    void speech.warmUp().then(() => {
+      if (request !== previewRef.current) return;
+      speech.speak('Hi, I am your co-pilot. Scholar Orin is just down those stairs. Take your time.');
+    });
+  }, [speech]);
+
+  /** Instant barge-in: stops the voice and keeps the rest of the current reply silent. */
+  const cancelSpeech = useCallback(() => {
+    if (turnRef.current) turnRef.current.isSilenced = true;
+    speech.cancel();
+  }, [speech]);
+
+  const detectorRef = useRef<ReturnType<typeof createBargeInDetector> | null>(null);
+  useEffect(() => {
+    if (!vadBargeIn) return;
+    const detector = createBargeInDetector({
+      onSpeech: cancelSpeech,
+      onProblem: (message) => appendTranscript('system', message, true, 'vad-problem'),
+    });
+    detectorRef.current = detector;
+    return () => {
+      detectorRef.current = null;
+      detector.destroy();
+    };
+  }, [appendTranscript, cancelSpeech, vadBargeIn]);
+  const isTalking = agentActivity === 'speaking';
+  useEffect(() => {
+    detectorRef.current?.setListening(isTalking && micMode !== 'muted');
+  }, [isTalking, micMode, vadBargeIn]);
+
+  /** Compares the shared screen with the last frame that was checked (48x27, under 0.2 ms). */
+  const readScene = useCallback((): { diffPct: number; isMajor: boolean } | null => {
+    const videoEl = screenPreviewVideoRef.current;
+    if (!screenStreamRef.current || !videoEl || videoEl.readyState < 2) return null;
+
+    if (!diffCanvasRef.current) {
+      const canvas = document.createElement('canvas');
+      canvas.width = DIFF_WIDTH;
+      canvas.height = DIFF_HEIGHT;
+      diffCanvasRef.current = canvas;
+    }
+    const ctx = diffCanvasRef.current.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+
+    const { sx, sy, sw, sh } = diffSourceRect(
+      videoEl.videoWidth,
+      videoEl.videoHeight,
+      diffSettingsRef.current.ignoreHudEdges,
+    );
+    ctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, DIFF_WIDTH, DIFF_HEIGHT);
+    const luma = lumaRef.current;
+    writeLuma(ctx.getImageData(0, 0, DIFF_WIDTH, DIFF_HEIGHT).data, luma.current);
+
+    const scene = luma.hasPrevious
+      ? {
+          diffPct: diffPercent(luma.current, luma.previous),
+          isMajor: isMajorSceneChange(luma.current, luma.previous),
         }
-      }
-    },
-    [],
-  );
+      : { diffPct: 100, isMajor: true };
+    setLastDiffPct(scene.diffPct);
+    return scene;
+  }, []);
 
-  /**
-   * Computes a super-fast 48x27 luminance pixel-diff (<0.2ms CPU) and only JPEG-encodes if changed.
-   */
-  const captureScreenFrameIfChanged = useCallback(
-    (forceCapture: boolean): { imageBase64: string; sizeKb: number; diffPct: number } | null => {
-      const videoEl = screenPreviewVideoRef.current;
-      if (!videoEl || videoEl.readyState < 2) return null;
+  /** Encodes the current frame and makes it the reference for later comparisons. */
+  const captureFrame = useCallback((): string => {
+    const videoEl = screenPreviewVideoRef.current;
+    if (!videoEl) return '';
+    const luma = lumaRef.current;
+    [luma.current, luma.previous] = [luma.previous, luma.current];
+    luma.hasPrevious = true;
 
-      const spec = CPU_PROFILE_SPECS[cpuProfileRef.current];
+    const spec = CPU_PROFILE_SPECS[cpuProfileRef.current];
+    encodeCanvasRef.current ??= document.createElement('canvas');
+    const canvas = encodeCanvasRef.current;
+    const srcW = videoEl.videoWidth || 1280;
+    const srcH = videoEl.videoHeight || 720;
+    const scale = Math.min(1, spec.maxWidth / Math.max(srcW, srcH));
+    const targetW = Math.max(160, Math.round(srcW * scale));
+    const targetH = Math.max(90, Math.round(srcH * scale));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
 
-      // 1. Ultra-fast 48x27 luminance change detection
-      if (!diffCanvasRef.current) {
-        const c = document.createElement('canvas');
-        c.width = 48;
-        c.height = 27;
-        diffCanvasRef.current = c;
-      }
-      const diffCtx = diffCanvasRef.current.getContext('2d', { willReadFrequently: true });
-      let diffPct = 100;
-
-      if (diffCtx) {
-        diffCtx.drawImage(videoEl, 0, 0, 48, 27);
-        const rgba = diffCtx.getImageData(0, 0, 48, 27).data;
-        const pixelCount = 48 * 27;
-        const luma = new Uint8Array(pixelCount);
-        for (let i = 0; i < pixelCount; i++) {
-          const off = i * 4;
-          luma[i] = (rgba[off] * 77 + rgba[off + 1] * 150 + rgba[off + 2] * 29) >> 8;
-        }
-
-        if (prevLumaRef.current && prevLumaRef.current.length === pixelCount) {
-          let changedPixels = 0;
-          const prev = prevLumaRef.current;
-          for (let i = 0; i < pixelCount; i++) {
-            if (Math.abs(luma[i] - prev[i]) > 14) changedPixels++;
-          }
-          diffPct = Math.round((changedPixels / pixelCount) * 1000) / 10;
-        }
-        setLastDiffPct(diffPct);
-
-        if (!forceCapture && diffPct < spec.diffThresholdPct) {
-          setFramesSkippedCount((c) => c + 1);
-          return null;
-        }
-        prevLumaRef.current = luma;
-      }
-
-      // 2. Compact JPEG encoding on reusable canvas
-      if (!encodeCanvasRef.current) {
-        encodeCanvasRef.current = document.createElement('canvas');
-      }
-      const encodeCanvas = encodeCanvasRef.current;
-      const srcW = videoEl.videoWidth || 1280;
-      const srcH = videoEl.videoHeight || 720;
-      const scale = Math.min(1, spec.maxWidth / Math.max(srcW, srcH));
-      const targetW = Math.max(160, Math.round(srcW * scale));
-      const targetH = Math.max(90, Math.round(srcH * scale));
-
-      if (encodeCanvas.width !== targetW || encodeCanvas.height !== targetH) {
-        encodeCanvas.width = targetW;
-        encodeCanvas.height = targetH;
-      }
-
-      const encCtx = encodeCanvas.getContext('2d');
-      if (!encCtx) return null;
-      encCtx.drawImage(videoEl, 0, 0, targetW, targetH);
-
-      const base64 = encodeCanvas.toDataURL('image/jpeg', spec.jpegQuality).split(',')[1] || '';
-      if (!base64) return null;
-      const sizeKb = Math.round(((base64.length * 3) / 4 / 1024) * 10) / 10;
-      setLastFrameSizeKb(sizeKb);
-      return { imageBase64: base64, sizeKb, diffPct };
-    },
-    [],
-  );
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    ctx.drawImage(videoEl, 0, 0, targetW, targetH);
+    const base64 = canvas.toDataURL('image/jpeg', spec.jpegQuality).split(',')[1] || '';
+    setLastFrameSizeKb(Math.round(((base64.length * 3) / 4 / 1024) * 10) / 10);
+    return base64;
+  }, []);
 
   const runCoPilotTurn = useCallback(
     async (opts: {
-      mode: 'interactive' | 'autonomous_watch';
+      mode: ActiveTurn['mode'];
       userMessage?: string;
-      forceFrame?: boolean;
-    }) => {
-      if (inFlightRef.current) return;
-      const cfg = providerConfigRef.current;
+      /** Speech arrives in pieces: join this one to a question that has no reply yet. */
+      continuesSpeech?: boolean;
+    }): Promise<TurnOutcome> => {
+      const isInteractive = opts.mode === 'interactive';
+      const previous = turnRef.current;
+      if (!isInteractive && previous) return 'superseded';
 
-      const captured =
-        screenStreamRef.current !== null
-          ? captureScreenFrameIfChanged(Boolean(opts.forceFrame))
-          : null;
-
-      if (opts.mode === 'autonomous_watch' && !captured) {
-        // Scene was static or no screen shared -> 0 network/API work!
-        return;
+      let userMessage = opts.userMessage || '';
+      if (
+        opts.continuesSpeech &&
+        previous?.mode === 'interactive' &&
+        !previous.hasReply &&
+        previous.userMessage
+      ) {
+        userMessage = `${previous.userMessage} ${userMessage}`;
       }
 
-      if (opts.mode === 'interactive') {
-        cancelSpeech();
-        if (opts.userMessage) {
+      const turn: ActiveTurn = {
+        controller: new AbortController(),
+        mode: opts.mode,
+        userMessage,
+        hasReply: false,
+        isSilenced: false,
+      };
+      previous?.controller.abort();
+      turnRef.current = turn;
+
+      if (isInteractive) {
+        speech.cancel();
+        if (opts.userMessage && !opts.continuesSpeech) {
           appendTranscript('user', opts.userMessage, true);
         }
+        setIsBusy(true);
+        setErrorMessage(null);
+        setAgentActivity('thinking');
       }
 
-      inFlightRef.current = true;
-      setIsBusy(true);
-      setAgentActivity('thinking');
-      setErrorMessage(null);
+      const cfg = providerConfigRef.current;
+      const roadmapAtStart = roadmapRef.current;
+      const transcriptId = `model-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const chunker = createSentenceChunker();
+      let shown = '';
+
+      // Sentence by sentence, not token by token: fewer renders, and speech can start early.
+      const release = (sentences: string[]) => {
+        for (const sentence of sentences) {
+          shown = shown ? `${shown} ${sentence}` : sentence;
+          if (ttsEnabledRef.current && !turn.isSilenced) speech.speak(sentence);
+        }
+        if (sentences.length > 0) appendTranscript('model', shown, false, transcriptId);
+      };
 
       try {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          'x-provider-id': cfg.providerId,
-          'x-provider-base-url': cfg.baseUrl,
-          'x-provider-model': cfg.model,
-        };
-        if (cfg.apiKey.trim()) {
-          headers['x-provider-api-key'] = cfg.apiKey.trim();
-        }
-
-        const resp = await fetch('/api/copilot-turn', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            providerId: cfg.providerId,
-            baseUrl: cfg.baseUrl,
-            model: cfg.model,
+        const imageBase64 = readScene() ? captureFrame() : '';
+        const result = await streamCopilotTurn(
+          cfg,
+          {
             mode: opts.mode,
-            userMessage: opts.userMessage || '',
-            imageBase64: captured?.imageBase64 || '',
+            userMessage,
+            imageBase64,
             currentVideoTimeSec: videoTimeRef.current,
-            roadmap: roadmapRef.current,
-            history: opts.mode === 'interactive' ? historyRef.current.slice(-6) : [],
-          }),
-        });
+            roadmap: roadmapAtStart,
+            history: isInteractive ? historyRef.current.slice(-6) : [],
+          },
+          {
+            onDelta: (text) => {
+              if (turnRef.current !== turn) return;
+              turn.hasReply = true;
+              release(chunker.push(text));
+            },
+            onReset: () => {
+              if (turnRef.current !== turn) return;
+              chunker.reset();
+              shown = '';
+              speech.cancel();
+              removeTranscript(transcriptId);
+            },
+          },
+          turn.controller.signal,
+        );
+        if (turnRef.current !== turn) return 'superseded';
 
-        const data = (await resp.json()) as {
-          replyText?: string;
-          isNoAlert?: boolean;
-          toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
-          error?: string;
-        };
-
-        if (!resp.ok) {
-          throw new Error(data.error || 'Provider request failed.');
+        const cannotSee = Boolean(imageBase64) && Boolean(result.missing?.includes('vision'));
+        if (imageBase64 && !cannotSee) setFramesAnalyzedCount((c) => c + 1);
+        if (cannotSee) {
+          const modelKey = `${cfg.baseUrl}|${cfg.model}`;
+          setBlindModel(modelKey);
+          // A fixed ID updates the existing notice instead of repeating it every turn.
+          appendTranscript(
+            'system',
+            `${cfg.model} cannot read images, so screen watch is off. It still answers from the roadmap. Pick a vision model in Settings to turn it back on.`,
+            true,
+            `blind-${modelKey}`,
+          );
+          if (!isInteractive) return 'blind';
         }
 
-        if (captured) {
-          setFramesAnalyzedCount((c) => c + 1);
+        if (result.fallbackFrom) {
+          const cause = result.fallbackReason === 'limit' ? 'has reached its limit' : 'is overloaded';
+          appendTranscript(
+            'system',
+            `${result.fallbackFrom} ${cause}, so ${result.model} is answering. QuestPilot tries it again after 10 minutes.`,
+            true,
+            `fallback-${result.fallbackFrom}`,
+          );
         }
 
-        if (Array.isArray(data.toolCalls) && data.toolCalls.length > 0) {
-          executeToolCalls(data.toolCalls);
-        }
+        release(chunker.flush());
 
-        const reply = (data.replyText || '').trim();
-        if (reply && !data.isNoAlert) {
-          appendTranscript('model', reply, true);
-          if (opts.mode === 'interactive') {
-            historyRef.current = [
-              ...historyRef.current.slice(-6),
-              { role: 'user', content: opts.userMessage || 'Check my screen.' },
-              { role: 'assistant', content: reply },
-            ];
-          }
-          speakText(reply);
-        } else {
-          setAgentActivity(isActiveRef.current ? 'listening' : 'idle');
+        // The objective IDs belong to the roadmap this turn was asked about.
+        const performed =
+          roadmapRef.current.id === roadmapAtStart.id
+            ? executeToolCalls(result.toolCalls, roadmapAtStart.milestones, callbacksRef.current)
+            : [];
+
+        const reply = result.replyText.trim();
+        if (reply) {
+          appendTranscript('model', reply, true, transcriptId);
+        } else if (performed.length > 0) {
+          // Some models only call a tool. Say what happened so the player is not left guessing.
+          release([performed.join(' ')]);
+          appendTranscript('model', performed.join(' '), true, transcriptId);
         }
+        if (isInteractive) {
+          historyRef.current = [
+            ...historyRef.current.slice(-4),
+            { role: 'user', content: userMessage || 'Check my screen.' },
+            { role: 'assistant', content: reply || performed.join(' ') || 'Done.' },
+          ];
+        }
+        return result.isNoAlert ? 'no_alert' : 'replied';
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : 'Co-Pilot request error.';
-        setErrorMessage(message);
-        setAgentActivity(isActiveRef.current ? 'listening' : 'idle');
+        if (turn.controller.signal.aborted || turnRef.current !== turn) return 'superseded';
+        setErrorMessage(err instanceof Error ? err.message : 'Co-Pilot request error.');
+        return 'failed';
       } finally {
-        inFlightRef.current = false;
-        setIsBusy(false);
+        if (turnRef.current === turn) {
+          turnRef.current = null;
+          if (isInteractive) setIsBusy(false);
+          if (!speech.isActive) settleActivity();
+        }
       }
     },
-    [appendTranscript, cancelSpeech, captureScreenFrameIfChanged, executeToolCalls, speakText],
+    [appendTranscript, captureFrame, readScene, removeTranscript, settleActivity, speech],
   );
 
-  // Stop & start ultra-low-CPU speech recognition (no continuous WebAudio RMS polling!)
-  const stopVoiceRecognition = useCallback(() => {
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.onend = null;
-        recognitionRef.current.stop();
-      } catch {
-        // Ignore stop race
+  const abortTurn = useCallback(() => {
+    turnRef.current?.controller.abort();
+    turnRef.current = null;
+    setIsBusy(false);
+  }, []);
+
+  /** Finishing keeps the words already heard; discarding drops them. */
+  const stopVoiceRecognition = useCallback((ending: 'finish' | 'discard') => {
+    window.clearTimeout(recognitionRestartRef.current);
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (!rec) return;
+    try {
+      if (ending === 'finish') {
+        rec.stop();
+      } else {
+        rec.onresult = null;
+        rec.abort();
       }
-      recognitionRef.current = null;
+    } catch {
+      // Ignore stop race
     }
   }, []);
 
   const startVoiceRecognition = useCallback(() => {
     if (!speechSupported) return;
-    stopVoiceRecognition();
+    stopVoiceRecognition('discard');
 
     const w = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
@@ -494,13 +575,17 @@ export function useLocalCoPilot({
     rec.lang = 'en-US';
 
     let interimId = `usr-live-${Date.now()}`;
+    let restartDelayMs = 350;
 
     // Instant simultaneous barge-in: cut off AI speech the moment player starts speaking
     rec.onspeechstart = () => {
-      cancelSpeech();
+      // This also fires on a cough, which must not mute an answer that has yet to start.
+      if (turnRef.current?.hasReply === false) speech.cancel();
+      else cancelSpeech();
     };
 
     rec.onresult = (ev) => {
+      restartDelayMs = 350;
       let interim = '';
       let finalChunk = '';
       for (let i = ev.resultIndex; i < ev.results.length; i++) {
@@ -522,127 +607,138 @@ export function useLocalCoPilot({
         void runCoPilotTurn({
           mode: 'interactive',
           userMessage: finalized,
-          forceFrame: true,
+          continuesSpeech: true,
         });
       }
     };
 
     rec.onerror = (ev) => {
-      if (ev.error === 'not-allowed') {
+      if (
+        ev.error === 'not-allowed' ||
+        ev.error === 'service-not-allowed' ||
+        ev.error === 'audio-capture'
+      ) {
+        // Restarting would only fail again, several times a second.
+        if (recognitionRef.current === rec) recognitionRef.current = null;
         setErrorMessage(
-          'Microphone permission denied. You can still type questions below or click Scan Screen.',
+          'Microphone unavailable or permission denied. You can still type questions below or click Scan Screen.',
         );
+      } else if (ev.error === 'network') {
+        restartDelayMs = 10_000;
       }
     };
 
     rec.onend = () => {
-      // Auto-restart recognition smoothly in continuous Simultaneous mode while active
-      if (isActiveRef.current && micModeRef.current === 'open_mic') {
-        window.setTimeout(() => {
-          if (isActiveRef.current && micModeRef.current === 'open_mic') {
-            try {
-              rec.start();
-            } catch {
-              // Ignore already-started race
-            }
-          }
-        }, 350);
-      }
+      // The browser ends a session after a silence; continuous mode picks it straight back up.
+      if (recognitionRef.current !== rec || micModeRef.current !== 'open_mic') return;
+      recognitionRestartRef.current = window.setTimeout(() => {
+        if (recognitionRef.current !== rec) return;
+        try {
+          rec.start();
+        } catch {
+          // Ignore already-started race
+        }
+      }, restartDelayMs);
     };
 
+    recognitionRef.current = rec;
     try {
       rec.start();
-      recognitionRef.current = rec;
     } catch {
-      // Ignore start race
+      recognitionRef.current = null;
     }
-  }, [appendTranscript, cancelSpeech, runCoPilotTurn, speechSupported, stopVoiceRecognition]);
+  }, [
+    appendTranscript,
+    cancelSpeech,
+    runCoPilotTurn,
+    speech,
+    speechSupported,
+    stopVoiceRecognition,
+  ]);
 
   // Sync voice recognition lifecycle with Active + MicMode + PTT
   useEffect(() => {
     if (!isActive || micMode === 'muted') {
-      stopVoiceRecognition();
-      return;
-    }
-    if (micMode === 'open_mic') {
+      stopVoiceRecognition('discard');
+    } else if (micMode === 'open_mic') {
       startVoiceRecognition();
-    } else if (micMode === 'push_to_talk') {
-      if (isPttPressed) {
-        cancelSpeech();
-        startVoiceRecognition();
-      } else {
-        stopVoiceRecognition();
-      }
+    } else if (isPttPressed) {
+      cancelSpeech();
+      startVoiceRecognition();
+    } else {
+      stopVoiceRecognition('finish');
     }
-    return () => {
-      stopVoiceRecognition();
-    };
   }, [cancelSpeech, isActive, isPttPressed, micMode, startVoiceRecognition, stopVoiceRecognition]);
 
-  // Global Push-to-Talk shortcut (Hold V or Space outside editable controls)
+  // Push-to-Talk shortcut (hold V or Space) while this window has focus
   useEffect(() => {
     if (!isActive || micMode !== 'push_to_talk') return;
-
-    const isEditable = (el: EventTarget | null) => {
-      if (!(el instanceof HTMLElement)) return false;
-      const tag = el.tagName;
-      return (
-        tag === 'INPUT' ||
-        tag === 'TEXTAREA' ||
-        tag === 'SELECT' ||
-        tag === 'BUTTON' ||
-        el.getAttribute('role') === 'slider' ||
-        el.isContentEditable
-      );
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isEditable(e.target)) return;
-      if (e.code === 'KeyV' || e.code === 'Space') {
-        if (e.code === 'Space') e.preventDefault();
-        if (!e.repeat) setIsPttPressed(true);
-      }
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'KeyV' || e.code === 'Space') {
-        setIsPttPressed(false);
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
+    return listenForPushToTalk(window, setIsPttPressed);
   }, [isActive, micMode]);
 
-  // Autonomous Eco Watch timer (diff-gated, zero work when static or in manual_only mode)
+  const modelKey = `${providerConfig.baseUrl}|${providerConfig.model}`;
+  const isWatching =
+    isActive &&
+    proactiveAlerts &&
+    screenMode !== 'none' &&
+    blindModel !== modelKey &&
+    CPU_PROFILE_SPECS[cpuProfile].intervalMs > 0;
+
+  // Autonomous watch. The interval stretches while nothing happens (8s -> 14s -> 20s on eco). In
+  // between, a pixel check still runs at the base pace so a new scene is noticed right away.
   useEffect(() => {
-    if (watchIntervalRef.current !== null) {
-      window.clearInterval(watchIntervalRef.current);
-      watchIntervalRef.current = null;
-    }
-
+    if (!isWatching) return;
     const spec = CPU_PROFILE_SPECS[cpuProfile];
-    if (!isActive || !proactiveAlerts || screenMode === 'none' || spec.intervalMs <= 0) {
-      return;
-    }
+    const backoff = createWatchBackoff(spec.intervalMs);
+    let isDisposed = false;
+    let dueAt = performance.now() + backoff.intervalMs;
 
-    watchIntervalRef.current = window.setInterval(() => {
-      void runCoPilotTurn({ mode: 'autonomous_watch', forceFrame: false });
-    }, spec.intervalMs);
+    const check = async () => {
+      if (turnRef.current) return;
+      const scene = readScene();
+      if (!scene) return;
+      if (scene.isMajor) backoff.reset();
+      else if (performance.now() < dueAt - 50) return;
+
+      const threshold = effectiveThreshold(
+        spec.diffThresholdPct,
+        diffSettingsRef.current.diffSensitivity,
+      );
+      if (scene.diffPct < threshold) {
+        setFramesSkippedCount((c) => c + 1);
+        backoff.idle();
+      } else {
+        const outcome = await runCoPilotTurn({ mode: 'autonomous_watch' });
+        if (outcome === 'replied') backoff.reset();
+        else if (outcome !== 'superseded') backoff.idle();
+      }
+      dueAt = performance.now() + backoff.intervalMs;
+      if (!isDisposed) setWatchIntervalMs(backoff.intervalMs);
+    };
+
+    const timer = createSteadyTimer(() => {
+      void check().finally(() => {
+        if (isDisposed) return;
+        const untilDue = dueAt - performance.now();
+        timer.schedule(untilDue > 0 ? Math.min(spec.intervalMs, untilDue) : spec.intervalMs);
+      });
+    });
+    timer.schedule(spec.intervalMs);
 
     return () => {
-      if (watchIntervalRef.current !== null) {
-        window.clearInterval(watchIntervalRef.current);
-        watchIntervalRef.current = null;
-      }
+      isDisposed = true;
+      timer.dispose();
+      setWatchIntervalMs(0);
     };
-  }, [cpuProfile, isActive, proactiveAlerts, runCoPilotTurn, screenMode]);
+  }, [cpuProfile, isWatching, readScene, runCoPilotTurn]);
+
+  // Frames cropped differently cannot be compared.
+  useEffect(() => {
+    lumaRef.current.hasPrevious = false;
+  }, [ignoreHudEdges]);
 
   const stopScreenMonitoring = useCallback(() => {
+    captureSessionRef.current += 1;
     if (demoAnimIntervalRef.current !== null) {
       window.clearInterval(demoAnimIntervalRef.current);
       demoAnimIntervalRef.current = null;
@@ -656,13 +752,14 @@ export function useLocalCoPilot({
     if (screenPreviewVideoRef.current) {
       screenPreviewVideoRef.current.srcObject = null;
     }
-    prevLumaRef.current = null;
+    lumaRef.current.hasPrevious = false;
     setScreenMode('none');
   }, []);
 
   const startDisplayScreenShare = useCallback(async () => {
+    stopScreenMonitoring();
+    const session = captureSessionRef.current;
     try {
-      stopScreenMonitoring();
       // Request ultra-low 2 FPS screen capture from OS compositor to keep game FPS untouched!
       const displayStream = await navigator.mediaDevices.getDisplayMedia({
         video: {
@@ -673,19 +770,21 @@ export function useLocalCoPilot({
         audio: false,
       });
 
-      const videoTrack = displayStream.getVideoTracks()[0];
-      if (videoTrack) {
-        videoTrack.addEventListener('ended', () => {
-          stopScreenMonitoring();
-        });
+      if (captureSessionRef.current !== session) {
+        for (const track of displayStream.getTracks()) track.stop();
+        return;
       }
 
+      displayStream.getVideoTracks()[0]?.addEventListener('ended', () => {
+        if (screenStreamRef.current === displayStream) stopScreenMonitoring();
+      });
+
       screenStreamRef.current = displayStream;
+      setScreenMode('display_share');
       if (screenPreviewVideoRef.current) {
         screenPreviewVideoRef.current.srcObject = displayStream;
         await screenPreviewVideoRef.current.play().catch(() => {});
       }
-      setScreenMode('display_share');
     } catch (err: unknown) {
       if (err instanceof DOMException && err.name === 'NotAllowedError') return;
       setErrorMessage(
@@ -696,6 +795,7 @@ export function useLocalCoPilot({
 
   const startDemoSimulatedFeed = useCallback(async () => {
     stopScreenMonitoring();
+    const session = captureSessionRef.current;
     const simCanvas = document.createElement('canvas');
     simCanvas.width = 640;
     simCanvas.height = 360;
@@ -711,6 +811,7 @@ export function useLocalCoPilot({
       });
       demoImageRef.current = img;
     }
+    if (captureSessionRef.current !== session) return;
 
     const drawSimFrame = () => {
       demoTickRef.current += 1;
@@ -745,15 +846,16 @@ export function useLocalCoPilot({
 
     const stream = simCanvas.captureStream(2);
     screenStreamRef.current = stream;
+    setScreenMode('demo_simulation');
     if (screenPreviewVideoRef.current) {
       screenPreviewVideoRef.current.srcObject = stream;
       await screenPreviewVideoRef.current.play().catch(() => {});
     }
-    setScreenMode('demo_simulation');
   }, [stopScreenMonitoring]);
 
   const startCoPilot = useCallback(() => {
     setErrorMessage(null);
+    setBlindModel(null);
     setIsActive(true);
     setAgentActivity('listening');
     const preset = PROVIDER_PRESETS[providerConfigRef.current.providerId];
@@ -766,10 +868,11 @@ export function useLocalCoPilot({
 
   const stopCoPilot = useCallback(() => {
     setIsActive(false);
+    setIsPttPressed(false);
+    abortTurn();
+    speech.cancel();
     setAgentActivity('idle');
-    stopVoiceRecognition();
-    cancelSpeech();
-  }, [cancelSpeech, stopVoiceRecognition]);
+  }, [abortTurn, speech]);
 
   const runInstantScreenScan = useCallback(
     async (question?: string) => {
@@ -784,7 +887,6 @@ export function useLocalCoPilot({
         userMessage:
           question ||
           'Inspect my current gameplay screen against the 100% roadmap. Tell me where I am, any missables right here, and what to do next.',
-        forceFrame: true,
       });
     },
     [runCoPilotTurn],
@@ -797,7 +899,6 @@ export function useLocalCoPilot({
       await runCoPilotTurn({
         mode: 'interactive',
         userMessage: trimmed,
-        forceFrame: true,
       });
     },
     [runCoPilotTurn],
@@ -806,10 +907,11 @@ export function useLocalCoPilot({
   useEffect(() => {
     return () => {
       stopScreenMonitoring();
-      stopVoiceRecognition();
-      cancelSpeech();
+      stopVoiceRecognition('discard');
+      abortTurn();
+      speech.cancel();
     };
-  }, [cancelSpeech, stopScreenMonitoring, stopVoiceRecognition]);
+  }, [abortTurn, speech, stopScreenMonitoring, stopVoiceRecognition]);
 
   return {
     isActive,
@@ -827,6 +929,7 @@ export function useLocalCoPilot({
     framesSkippedCount,
     lastFrameSizeKb,
     lastDiffPct,
+    watchIntervalMs,
     transcripts,
     screenPreviewVideoRef,
     startCoPilot,
@@ -837,5 +940,7 @@ export function useLocalCoPilot({
     runInstantScreenScan,
     sendTextPrompt,
     cancelSpeech,
+    previewVoice,
+    neuralStatus,
   };
 }

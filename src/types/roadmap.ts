@@ -15,6 +15,8 @@ export interface ProviderPreset {
   shortName: string;
   baseUrl: string;
   defaultVisionModel: string;
+  /** Answers while the default model is overloaded or out of free requests. */
+  fallbackModel?: string;
   suggestedModels: string[];
   requiresApiKey: boolean;
   keyEnvVars: string[];

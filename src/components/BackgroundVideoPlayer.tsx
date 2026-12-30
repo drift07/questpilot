@@ -10,6 +10,7 @@ import {
 import { FolderOpen, Pause, Play, RotateCcw, Volume2, VolumeX } from 'lucide-react';
 import type { WalkthroughMilestone, WalkthroughRoadmap } from '../types/roadmap';
 import { formatTimecode } from '../utils/timecode';
+import { extractYouTubeId } from '../utils/youtubeId';
 
 export interface BackgroundVideoPlayerHandle {
   seekTo: (seconds: number, autoPlay?: boolean) => void;
@@ -57,25 +58,6 @@ declare global {
   }
 }
 
-function extractYouTubeId(url?: string): string | null {
-  if (!url) return null;
-  try {
-    const parsed = new URL(url);
-    if (parsed.hostname === 'youtu.be') {
-      return parsed.pathname.replace(/^\//, '') || null;
-    }
-    if (parsed.searchParams.get('v')) {
-      return parsed.searchParams.get('v');
-    }
-    if (parsed.pathname.startsWith('/embed/')) {
-      return parsed.pathname.replace('/embed/', '').split('/')[0] || null;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 export const BackgroundVideoPlayer = forwardRef<
   BackgroundVideoPlayerHandle,
   BackgroundVideoPlayerProps
@@ -83,6 +65,13 @@ export const BackgroundVideoPlayer = forwardRef<
   { roadmap, localVideoObjectUrl, onReattachLocalVideo, onTimeUpdate, onSelectMilestone },
   ref,
 ) {
+  // The parent's callback changes with every checklist edit. Reading it through a ref keeps the
+  // effects below stable, so ticking off an objective does not rebuild the YouTube player.
+  const onTimeUpdateRef = useRef(onTimeUpdate);
+  useEffect(() => {
+    onTimeUpdateRef.current = onTimeUpdate;
+  }, [onTimeUpdate]);
+
   const youtubeId = useMemo(() => extractYouTubeId(roadmap.source_url), [roadmap.source_url]);
   const needsLocalReattach =
     roadmap.source_type === 'local_video' && !localVideoObjectUrl;
@@ -102,6 +91,12 @@ export const BackgroundVideoPlayer = forwardRef<
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
+  const currentTimeRef = useRef(0);
+  const reportTime = useCallback((seconds: number) => {
+    currentTimeRef.current = seconds;
+    setCurrentTime(seconds);
+    onTimeUpdateRef.current(seconds);
+  }, []);
 
   const estimatedMaxDuration = useMemo(() => {
     const maxMilestone = roadmap.milestones.reduce(
@@ -173,10 +168,9 @@ export const BackgroundVideoPlayer = forwardRef<
       const p = ytPlayerRef.current;
       if (p && typeof p.getCurrentTime === 'function') {
         const t = p.getCurrentTime() || 0;
-        setCurrentTime(t);
-        onTimeUpdate(t);
+        if (t !== currentTimeRef.current) reportTime(t);
       }
-    }, 500);
+    }, 1000);
 
     return () => {
       cancelled = true;
@@ -190,30 +184,22 @@ export const BackgroundVideoPlayer = forwardRef<
         ytPlayerRef.current = null;
       }
     };
-  }, [mode, youtubeId, onTimeUpdate]);
+  }, [mode, reportTime, youtubeId]);
 
   useEffect(() => {
     if (mode !== 'preset_sim' || !isPlaying) return;
     const timer = window.setInterval(() => {
-      setCurrentTime((prev) => {
-        const next = prev + 0.5;
-        if (next >= duration) {
-          setIsPlaying(false);
-          onTimeUpdate(duration);
-          return duration;
-        }
-        onTimeUpdate(next);
-        return next;
-      });
+      const next = Math.min(duration, currentTimeRef.current + 0.5);
+      reportTime(next);
+      if (next >= duration) setIsPlaying(false);
     }, 500);
     return () => window.clearInterval(timer);
-  }, [mode, isPlaying, duration, onTimeUpdate]);
+  }, [mode, isPlaying, duration, reportTime]);
 
   const seekTo = useCallback(
     (seconds: number, autoPlay = true) => {
       const clamped = Math.max(0, Math.min(duration, seconds));
-      setCurrentTime(clamped);
-      onTimeUpdate(clamped);
+      reportTime(clamped);
 
       if (mode === 'youtube' && ytPlayerRef.current) {
         ytPlayerRef.current.seekTo(clamped, true);
@@ -231,7 +217,7 @@ export const BackgroundVideoPlayer = forwardRef<
         setIsPlaying(true);
       }
     },
-    [duration, mode, onTimeUpdate],
+    [duration, mode, reportTime],
   );
 
   const play = useCallback(() => {
@@ -329,9 +315,7 @@ export const BackgroundVideoPlayer = forwardRef<
               if (e.currentTarget.duration > 0) setDuration(e.currentTarget.duration);
             }}
             onTimeUpdate={(e) => {
-              const t = e.currentTarget.currentTime;
-              setCurrentTime(t);
-              onTimeUpdate(t);
+              reportTime(e.currentTarget.currentTime);
             }}
           />
         )}

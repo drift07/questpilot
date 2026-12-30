@@ -2,13 +2,18 @@ import { useEffect, useState } from 'react';
 import { FileText, Film, Link2, Loader2, Sparkles, Upload, X } from 'lucide-react';
 import { PROVIDER_PRESETS } from '../data/providers';
 import type { ProviderConfig, WalkthroughRoadmap } from '../types/roadmap';
+import { providerHeaders } from '../utils/copilotClient';
 import { sampleLocalVideoKeyframes } from '../utils/keyframeSampler';
 
 interface AnalyzeWalkthroughModalProps {
   isOpen: boolean;
   providerConfig: ProviderConfig;
   onClose: () => void;
-  onAnalyzed: (roadmap: WalkthroughRoadmap, localObjectUrl: string | null) => void;
+  onAnalyzed: (
+    roadmap: WalkthroughRoadmap,
+    localObjectUrl: string | null,
+    timingSource?: 'chapters' | 'captions' | 'none',
+  ) => void;
 }
 
 export function AnalyzeWalkthroughModal({
@@ -62,8 +67,8 @@ export function AnalyzeWalkthroughModal({
     }
 
     setIsAnalyzing(true);
+    let localObjectUrl: string | null = null;
     try {
-      let localObjectUrl: string | null = null;
       let sampledFrames: Array<{ timestampSec: number; imageBase64: string }> = [];
 
       if (sourceTab === 'local' && videoFile) {
@@ -77,23 +82,10 @@ export function AnalyzeWalkthroughModal({
 
       setProgressLabel(`Building 100% roadmap with ${activePreset.shortName}...`);
 
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'x-provider-id': providerConfig.providerId,
-        'x-provider-base-url': providerConfig.baseUrl,
-        'x-provider-model': providerConfig.model,
-      };
-      if (providerConfig.apiKey.trim()) {
-        headers['x-provider-api-key'] = providerConfig.apiKey.trim();
-      }
-
       const resp = await fetch('/api/analyze-walkthrough', {
         method: 'POST',
-        headers,
+        headers: providerHeaders(providerConfig),
         body: JSON.stringify({
-          providerId: providerConfig.providerId,
-          baseUrl: providerConfig.baseUrl,
-          model: providerConfig.model,
           youtubeUrl: sourceTab === 'youtube' ? youtubeUrl.trim() : '',
           notesText: sourceTab === 'notes' ? notesText.trim() : '',
           sourceFilename: sourceTab === 'local' ? videoFile?.name : undefined,
@@ -105,6 +97,7 @@ export function AnalyzeWalkthroughModal({
 
       const payload = (await resp.json()) as {
         roadmap?: WalkthroughRoadmap;
+        timingSource?: 'chapters' | 'captions' | 'none';
         error?: string;
       };
 
@@ -112,9 +105,10 @@ export function AnalyzeWalkthroughModal({
         throw new Error(payload.error || 'Walkthrough analysis failed.');
       }
 
-      onAnalyzed(payload.roadmap, localObjectUrl);
+      onAnalyzed(payload.roadmap, localObjectUrl, payload.timingSource);
       onClose();
     } catch (err: unknown) {
+      if (localObjectUrl) URL.revokeObjectURL(localObjectUrl);
       setError(err instanceof Error ? err.message : 'Unable to analyze walkthrough.');
     } finally {
       setIsAnalyzing(false);
@@ -213,7 +207,7 @@ export function AnalyzeWalkthroughModal({
                 autoFocus
               />
               <span className="field-hint">
-                Fetches video title &amp; chapter timestamps directly via HTTP (0% video decoding CPU) and embeds the synced YouTube player in the background.
+                Reads the video&apos;s chapters, or its timed captions if it has none, as plain text (no video download) and embeds the synced YouTube player in the background.
               </span>
             </div>
           )}
